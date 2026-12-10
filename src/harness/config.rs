@@ -67,6 +67,29 @@ pub struct Leaderboard {
     /// `null` for CPU-only leaderboards.
     #[serde(default)]
     pub cuda_arch: Option<String>,
+    /// Wall-clock budget for the whole run (conformance + every trial, including
+    /// worker init, thermal gates and audits). Bounds how long one submission
+    /// can hold a dedicated GPU host (docs/SECURITY-REVIEW.md, Pass 3, H17).
+    #[serde(default = "default_run_deadline_s")]
+    pub run_deadline_s: u64,
+    /// cgroup v2 `memory.max` for each worker when TPOW_CGROUP_PARENT is set (H15).
+    #[serde(default = "default_worker_memory_max_bytes")]
+    pub worker_memory_max_bytes: u64,
+    /// cgroup v2 `pids.max` (threads) for each worker when TPOW_CGROUP_PARENT is set.
+    #[serde(default = "default_worker_pids_max")]
+    pub worker_pids_max: u64,
+}
+
+fn default_run_deadline_s() -> u64 {
+    1800
+}
+
+fn default_worker_memory_max_bytes() -> u64 {
+    32 << 30 // 32 GiB of host RAM (the baseline needs well under 1 GiB)
+}
+
+fn default_worker_pids_max() -> u64 {
+    1024
 }
 
 /// Exclusive upper bound on the random `first_unit` drawn for each timed trial.
@@ -113,6 +136,14 @@ impl Leaderboard {
         }
         if self.init_timeout_s == 0 || self.trial_timeout_s == 0 {
             return Err("init_timeout_s and trial_timeout_s must be positive".into());
+        }
+        if self.run_deadline_s == 0 {
+            return Err("run_deadline_s must be positive".into());
+        }
+        if self.worker_memory_max_bytes < (1 << 30) || self.worker_pids_max < 16 {
+            return Err(
+                "worker_memory_max_bytes >= 1 GiB and worker_pids_max >= 16 required".into(),
+            );
         }
         if !matches!(self.sandbox.as_str(), "bwrap" | "auto") {
             return Err(format!(

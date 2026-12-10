@@ -2,14 +2,22 @@
 # which Yukon dispatches for each submission (refs/heads/submissions/*).
 #
 # Trust model:
-#   * The harness, scripts and leaderboard config come from a TRUSTED checkout of
-#     the default branch. The submission contributes only solvers/<track>/.
+#   * This executor is called at @main (never the submission ref), and the
+#     self-hosted runner group admits only this workflow ref. A job-level if:
+#     gates event_name, allowed track names, and allowed refs before any runner
+#     is allocated; runner labels and shared-host concurrency are derived
+#     internally from inputs.track (Pass 4, CRIT-1).
+#   * The harness, scripts and leaderboard config come from a TRUSTED checkout
+#     at the executor's own commit, verified via job.workflow_ref and ancestry
+#     on the default branch. The submission contributes only solvers/<track>/,
+#     verified as a single commit directly on an ancestor of the default branch
+#     with no edits outside solvers/<track>/.
 #   * The submission tree is audited (regular files/dirs only, safe path charset,
-#     no symlinks/submodules, entry + byte caps), staged into the trusted tree,
-#     and the untrusted checkout is deleted before Setup or Benchmark runs.
-#   * The solver is compiled inside bubblewrap with fixed flags (H2/H8) and runs
-#     under bubblewrap + seccomp with no network, allow-listed read-only paths,
-#     and only the selected GPU's device nodes (H1/H3/H5).
+#     no symlinks/submodules/.git*, entry + byte caps), staged into the trusted
+#     tree, and the untrusted checkout is deleted before Setup or Benchmark runs.
+#   * The solver is compiled inside bubblewrap with fixed flags (H2/H8/H19) and
+#     runs under bubblewrap + seccomp + cgroups with no network, allow-listed
+#     read-only paths, and only the selected GPU's device nodes (H1/H3/H5/H15).
 #   * Timing is external, the seed and random first_unit < 2^40 are revealed
 #     only after READY, and outputs are audited on the CPU against the reference.
 name: Benchmark GPU track (reusable)
@@ -18,10 +26,7 @@ on:
   workflow_call:
     inputs:
       track:
-        required: true
-        type: string
-      runs_on:
-        description: JSON array of runner labels for the dedicated GPU host
+        description: Official ranked track name (mapped internally to runner labels)
         required: true
         type: string
 
@@ -31,23 +36,129 @@ permissions:
 jobs:
   benchmark:
     name: Benchmark ${{ inputs.track }}
-    runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: 30
+    # Control-plane admission gate (Pass 4, CRIT-1): evaluated by GitHub before
+    # allocating a self-hosted runner. Rejects pull_request callers, invalid or
+    # injected track names, and unexpected refs even if G1 admits this workflow.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.track == 'h100-sxm' || inputs.track == 'h100-nvl' ||
+       inputs.track == 'h200-sxm' || inputs.track == 'h100-sxm-gpucpu') &&
+      (startsWith(github.ref, 'refs/heads/submissions/') ||
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    runs-on:
+      - self-hosted
+      - linux
+      - x64
+      - "${{ inputs.track == 'h100-nvl' && 'tpow-h100-nvl' || inputs.track == 'h200-sxm' && 'tpow-h200-sxm' || 'tpow-h100-sxm' }}"
+    # Shared-host serialisation across callers and tracks (h100-sxm and
+    # h100-sxm-gpucpu share tpow-h100-sxm); queue rather than SIGKILL in-flight runs.
+    concurrency:
+      group: "tpow-gpu-${{ inputs.track == 'h100-nvl' && 'tpow-h100-nvl' || inputs.track == 'h200-sxm' && 'tpow-h200-sxm' || 'tpow-h100-sxm' }}"
+      cancel-in-progress: false
+    # tpow-bench enforces run_deadline_s (1800 s); this leaves room for setup.
+    timeout-minutes: 45
     outputs:
       score: ${{ steps.score.outputs.value }}
     env:
       TRACK: ${{ inputs.track }}
+      # Do NOT bind TPOW_REQUIRE_CGROUP / TPOW_PREFLIGHT_STRICT directly here:
+      # unset repository variables evaluate to "" and would clobber host-set 1
+      # values on an upstream copy (Pass 4, HIGH-3). Resolved fail-closed below.
+      REPO_REQUIRE_CGROUP: ${{ vars.TPOW_REQUIRE_CGROUP }}
+      REPO_PREFLIGHT_STRICT: ${{ vars.TPOW_PREFLIGHT_STRICT }}
+      # Disable global /etc/gitconfig git-lfs smudge filters during untrusted checkout.
+      GIT_LFS_SKIP_SMUDGE: "1"
     steps:
-      - name: Checkout trusted harness (default branch)
+      # Trust anchor (Pass 3 H18 + Pass 4 CRIT-1/HIGH-3/MED-10). Verify executor
+      # provenance, ref pinning (blocking historical main-SHA downgrade), event,
+      # track allowlist, and resolve fail-closed host/repo security posture.
+      - name: Verify executor provenance and posture
+        id: provenance
+        shell: bash
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+          WF_REF: ${{ job.workflow_ref }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          [[ "$EVENT_NAME" == "workflow_dispatch" ]] || { echo "refusing non-dispatch event '$EVENT_NAME'" >&2; exit 1; }
+          case "$TRACK" in
+            h100-sxm|h100-nvl|h200-sxm|h100-sxm-gpucpu) ;;
+            *) echo "invalid or unapproved track name" >&2; exit 1 ;;
+          esac
+          [[ "$DEFAULT_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "invalid default branch name" >&2; exit 1; }
+          [[ "$WF_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "executor commit (job.workflow_sha) unavailable: '$WF_SHA'" >&2; exit 1; }
+          if [[ "${WF_REPO,,}" != "${REPO,,}" ]]; then
+            echo "executor workflow comes from '$WF_REPO', not this repository '$REPO'" >&2; exit 1
+          fi
+          expected_wf_ref="${REPO}/.github/workflows/benchmark-gpu.yml@refs/heads/${DEFAULT_BRANCH}"
+          if [[ "${WF_REF,,}" != "${expected_wf_ref,,}" ]]; then
+            echo "executor workflow ref '$WF_REF' must equal '$expected_wf_ref'" >&2; exit 1
+          fi
+
+          # Resolve fail-closed posture flags (default 1; host-set 1 always wins).
+          resolve_guardrail() {
+            local host_val="$1" repo_val="$2"
+            if [[ "$host_val" == "1" || "$repo_val" == "1" ]]; then
+              echo "1"
+            elif [[ "$host_val" == "0" || "$repo_val" == "0" ]]; then
+              echo "0"
+            else
+              echo "1"
+            fi
+          }
+          req_cgroup="$(resolve_guardrail "${TPOW_REQUIRE_CGROUP:-}" "${REPO_REQUIRE_CGROUP:-}")"
+          preflight_strict="$(resolve_guardrail "${TPOW_PREFLIGHT_STRICT:-}" "${REPO_PREFLIGHT_STRICT:-}")"
+          {
+            echo "TPOW_REQUIRE_CGROUP=$req_cgroup"
+            echo "TPOW_PREFLIGHT_STRICT=$preflight_strict"
+          } >> "$GITHUB_ENV"
+          echo "posture: TPOW_REQUIRE_CGROUP=$req_cgroup TPOW_PREFLIGHT_STRICT=$preflight_strict"
+
+          # Wipe any stale staging/result dirs left by an earlier interrupted run.
+          rm -rf -- _upload trusted/results
+
+      - name: Checkout trusted harness (executor commit)
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          repository: ${{ github.repository }}
+          ref: ${{ job.workflow_sha || 'refs/heads/__executor-sha-unavailable__' }}
           path: trusted
+          fetch-depth: 0
           persist-credentials: false
           submodules: false
           lfs: false
           # Cleaned in the next step instead, keeping the build caches.
           clean: false
+
+      - name: Verify harness commit is on the default branch
+        working-directory: trusted
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SERVER_URL: ${{ github.server_url }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$DEFAULT_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "invalid default branch name" >&2; exit 1; }
+          # Ephemeral in-memory auth header (never written to .git/config or argv),
+          # so private pre-launch staging repos work with persist-credentials: false (OP-1).
+          if [[ -n "${GH_TOKEN:-}" ]]; then
+            server="${SERVER_URL%/}"
+            auth_b64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0 2>/dev/null || printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${server}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}" \
+              git fetch --no-tags --quiet origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+            unset GH_TOKEN auth_b64
+          else
+            git fetch --no-tags --quiet origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+          fi
+          git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH" \
+            || { echo "harness commit $(git rev-parse HEAD) is not on $DEFAULT_BRANCH; refusing to run" >&2; exit 1; }
 
       # Wipe every untracked and ignored file except the trusted harness build
       # (target/) and pinned CUTLASS, so each submission skips a cold cargo build
@@ -56,9 +167,14 @@ jobs:
       # lockfile or toolchain change, and fetch-cutlass.sh re-verifies the pinned
       # commit and a clean tree on every run.
       - name: Clean trusted tree (keep harness build and CUTLASS)
+        id: clean
         working-directory: trusted
         shell: bash
-        run: git clean -ffdx -e /target -e /third_party/cutlass
+        run: |
+          set -euo pipefail
+          git clean -ffdx -e /target -e /third_party/cutlass
+          rm -rf -- ../_upload
+          echo "ok=true" >> "$GITHUB_OUTPUT"
 
       - name: Checkout submission (untrusted)
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -71,44 +187,75 @@ jobs:
           lfs: false
           clean: true
 
-      # Yukon enforces editablePaths when it builds the commit; check again here.
+      # Yukon enforces editablePaths when it builds the commit; verify unconditionally
+      # for every submission (not gated solely on refs/heads/submissions/*) and prove
+      # HEAD^ itself is on origin/$DEFAULT_BRANCH so multi-commit branches cannot hide
+      # non-editable edits in earlier commits (Pass 4, HIGH-8).
       - name: Verify submission surface
-        if: startsWith(github.ref, 'refs/heads/submissions/')
-        working-directory: untrusted
         shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SUBMISSION_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
           export LC_ALL=C
-          if [[ ! "$TRACK" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
-            echo "invalid track name: $TRACK" >&2; exit 1
-          fi
-          read -r -a parents <<< "$(git rev-list --parents -n 1 HEAD)"
-          (( ${#parents[@]} == 2 )) || { echo "submission must be a single-parent commit" >&2; exit 1; }
-          while IFS= read -r -d '' p; do
-            case "$p" in
-              "solvers/$TRACK"/*) ;;
-              *) echo "submission changed a non-editable path: $p" >&2; exit 1 ;;
-            esac
-            if [[ ! "$p" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-              echo "submission path contains disallowed characters" >&2; exit 1
-            fi
-          done < <(git diff --no-renames --name-only -z HEAD^ HEAD)
+          case "$TRACK" in
+            h100-sxm|h100-nvl|h200-sxm|h100-sxm-gpucpu) ;;
+            *) echo "invalid track name" >&2; exit 1 ;;
+          esac
+
           while IFS= read -r -d '' rec; do
             mode="${rec%% *}"
             case "$mode" in
               100644|100755) ;;
               *) echo "submission contains disallowed git mode $mode (symlinks/submodules forbidden)" >&2; exit 1 ;;
             esac
-          done < <(git ls-tree -r -z HEAD -- "solvers/$TRACK")
+          done < <(git -C untrusted ls-tree -r -z HEAD -- "solvers/$TRACK")
+
+          harness_sha="$(git -C trusted rev-parse HEAD)"
+          default_sha="$(git -C trusted rev-parse "origin/$DEFAULT_BRANCH")"
+          submission_sha="$(git -C untrusted rev-parse HEAD)"
+
+          if [[ "$SUBMISSION_REF" == "refs/heads/$DEFAULT_BRANCH" && ( "$submission_sha" == "$harness_sha" || "$submission_sha" == "$default_sha" ) ]]; then
+            echo "default-branch baseline run ($submission_sha); skipping single-parent submission diff"
+            exit 0
+          fi
+
+          read -r -a parents <<< "$(git -C untrusted rev-list --parents -n 1 HEAD)"
+          (( ${#parents[@]} == 2 )) || { echo "submission must be a single-parent commit" >&2; exit 1; }
+          parent_sha="${parents[1]}"
+
+          # Prove HEAD^ is an ancestor of origin/$DEFAULT_BRANCH and matches the
+          # trusted repo's exact tree, so HEAD^..HEAD equals origin/$DEFAULT_BRANCH...HEAD.
+          git -C trusted merge-base --is-ancestor "$parent_sha" "origin/$DEFAULT_BRANCH" \
+            || { echo "submission parent $parent_sha is not on $DEFAULT_BRANCH (multi-commit or unmerged base forbidden)" >&2; exit 1; }
+          trusted_parent_tree="$(git -C trusted rev-parse "${parent_sha}^{tree}")"
+          untrusted_parent_tree="$(git -C untrusted rev-parse 'HEAD^^{tree}')"
+          [[ "$trusted_parent_tree" == "$untrusted_parent_tree" ]] \
+            || { echo "submission parent tree mismatch" >&2; exit 1; }
+
+          while IFS= read -r -d '' p; do
+            # Validate charset BEFORE any error output so filenames containing newlines
+            # or control characters cannot inject GitHub Actions workflow commands (MED-3).
+            if [[ ! "$p" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "submission changed path contains disallowed characters" >&2; exit 1
+            fi
+            case "$p" in
+              "solvers/$TRACK"/*) ;;
+              *) echo "submission changed a non-editable path: $p" >&2; exit 1 ;;
+            esac
+          done < <(git -C untrusted diff --no-renames --name-only -z HEAD^ HEAD)
 
       - name: Stage solver into trusted tree
+        id: stage
         shell: bash
         run: |
           set -euo pipefail
           export LC_ALL=C
-          if [[ ! "$TRACK" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
-            echo "invalid track name: $TRACK" >&2; exit 1
-          fi
+          case "$TRACK" in
+            h100-sxm|h100-nvl|h200-sxm|h100-sxm-gpucpu) ;;
+            *) echo "invalid track name" >&2; exit 1 ;;
+          esac
           lb="trusted/leaderboards/$TRACK.json"
           [[ -f "$lb" ]] || { echo "missing trusted leaderboard $lb" >&2; exit 1; }
           jq -e --arg t "$TRACK" '.name == $t and .official == true and .sandbox == "bwrap"' "$lb" >/dev/null \
@@ -145,7 +292,7 @@ jobs:
             fi
             IFS=/ read -r -a segs <<< "$rel"
             for seg in "${segs[@]}"; do
-              if [[ -z "$seg" || "$seg" == "." || "$seg" == ".." || "$seg" == -* ]]; then
+              if [[ -z "$seg" || "$seg" == "." || "$seg" == ".." || "$seg" == -* || "$seg" == ".git" || "$seg" == ".gitattributes" || "$seg" == ".gitmodules" ]]; then
                 echo "solver tree contains disallowed path segment '$seg'" >&2; exit 1
               fi
             done
@@ -177,28 +324,45 @@ jobs:
 
           # Remove untrusted repository immediately once only solvers/$TRACK is staged.
           rm -rf -- untrusted
+          echo "track_ok=true" >> "$GITHUB_OUTPUT"
 
       - name: Runner preflight
         shell: bash
+        env:
+          RUNNER_NAME: ${{ runner.name }}
         run: |
           set -euo pipefail
+          gpu_idx="${TPOW_GPU_INDEX:-0}"
+          [[ "$gpu_idx" =~ ^[0-9]+$ ]] || { echo "invalid TPOW_GPU_INDEX" >&2; exit 1; }
           mkdir -p "trusted/results/$TRACK"
           {
             echo "date: $(date -u +%FT%TZ)"
-            echo "host: $(hostname)"
+            echo "runner: ${RUNNER_NAME}"
             echo "kernel: $(uname -r)"
             echo "cpu: $(awk -F: '/^model name/ {print $2; exit}' /proc/cpuinfo) x $(nproc)"
             echo "bwrap: $(bwrap --version 2>&1 || echo missing)"
             echo "userns_apparmor: $(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo n/a)"
             echo "harness_sha: ${HARNESS_SHA:-unknown}"
             echo "submission_sha: ${SUBMISSION_SHA:-unknown}"
-            nvidia-smi --query-gpu=index,name,uuid,driver_version,vbios_version,power.limit,power.default_limit,clocks.max.sm,persistence_mode,ecc.mode.current,mig.mode.current --format=csv
-            nvidia-smi --query-compute-apps=pid,process_name --format=csv
+            nvidia-smi --id="$gpu_idx" --query-gpu=index,name,uuid,driver_version,vbios_version,power.limit,power.default_limit,clocks.max.sm,persistence_mode,ecc.mode.current,mig.mode.current --format=csv
+            nvidia-smi --id="$gpu_idx" --query-compute-apps=pid,process_name --format=csv
           } | tee "trusted/results/$TRACK/runner.txt"
+
+      # Host isolation posture (docs/RUNNER-HARDENING.md). Hard checks always
+      # fail closed; posture checks default fail-closed (TPOW_PREFLIGHT_STRICT=1)
+      # via the provenance step above. Output is safe for public logs.
+      - name: Host security preflight
+        working-directory: trusted
+        shell: bash
+        run: tools/runner-preflight.sh
 
       - name: Setup
         working-directory: trusted
         shell: bash
+        env:
+          # Ranked hosts must be pre-provisioned: never run apt-get, curl | sh,
+          # or online cargo fetches at job time (Pass 4, MED-8/OP-4).
+          TPOW_OFFLINE_SETUP: "1"
         run: |
           set -euo pipefail
           ./setup.sh --track "$TRACK"
@@ -210,15 +374,22 @@ jobs:
           if [[ -n "$nvcc_bin" && -x "$nvcc_bin" ]]; then
             nvcc_line="$("$nvcc_bin" --version 2>/dev/null | tail -1 || echo unknown)"
           fi
+          cutlass_dir="${TPOW_CUTLASS_DIR:-third_party/cutlass}"
+          cutlass_commit="unknown"
+          if [[ -d "$cutlass_dir/.git" ]]; then
+            cutlass_commit="$(git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$cutlass_dir" rev-parse HEAD 2>/dev/null || echo unknown)"
+          elif [[ -f "$cutlass_dir/.tpow-cutlass-commit" ]]; then
+            cutlass_commit="$(cat "$cutlass_dir/.tpow-cutlass-commit" 2>/dev/null || echo unknown)"
+          fi
           {
             echo "nvcc: $nvcc_line"
-            echo "cutlass: $(git -C third_party/cutlass rev-parse HEAD 2>/dev/null || echo unknown)"
+            echo "cutlass: $cutlass_commit"
           } >> "results/$TRACK/runner.txt"
 
       # Never interpolate ${{ }} expressions into run: scripts: a branch name may
       # contain shell syntax (docs/SECURITY-REVIEW.md H4). Pass them via env.
       # Worker stderr is dropped (it could carry host data into public logs, H3)
-      # and the untrusted solver is compiled inside bubblewrap (H2/H8).
+      # and the untrusted solver is compiled inside bubblewrap (H2/H8/H19).
       - name: Benchmark
         working-directory: trusted
         shell: bash
@@ -228,8 +399,23 @@ jobs:
           TPOW_BUILD_SANDBOX: required
         run: |
           set -euo pipefail
-          unset TPOW_UNSAFE_NO_SANDBOX TPOW_ALLOW_FORK TPOW_SOLVER_SRC
-          ./benchmark.sh --track "$TRACK" --note "$NOTE"
+          # Scrub unsafe override and compiler-injection env vars while preserving
+          # operator host posture vars (TPOW_GPU_INDEX, TPOW_GPU_MINOR,
+          # TPOW_CGROUP_PARENT, TPOW_REQUIRE_CGROUP, TPOW_PREFLIGHT_STRICT,
+          # TPOW_SANDBOX_HIDE, TPOW_EGRESS_*, TPOW_RUNNER_EPHEMERAL, TPOW_CUTLASS_DIR).
+          unset TPOW_UNSAFE_NO_SANDBOX TPOW_ALLOW_FORK TPOW_SOLVER_SRC \
+            TPOW_SANDBOX_RO TPOW_WORKER_LD_LIBRARY_PATH \
+            TPOW_BUILD_TIMEOUT_S TPOW_MAX_SOLVER_BYTES TPOW_BUILD_MAX_VMEM_KB \
+            TPOW_LOCK_FILE TPOW_LOCK_DIR TPOW_TRACK \
+            NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS RUSTFLAGS CARGO_TARGET_DIR \
+            CPATH CPLUS_INCLUDE_PATH C_INCLUDE_PATH LIBRARY_PATH LD_PRELOAD
+          # Scope scratch and build temp dirs inside trusted/build so Cleanup
+          # workspace sweeps them even if the job is SIGKILLed (Pass 4, MED-9).
+          mkdir -p "$PWD/build/scratch" "$PWD/build/tmp"
+          chmod 0700 "$PWD/build/scratch" "$PWD/build/tmp"
+          export TPOW_SCRATCH_BASE="$PWD/build/scratch"
+          export TMPDIR="$PWD/build/tmp"
+          ./benchmark.sh --track "$TRACK" --note="$NOTE"
 
       - name: Report score
         id: score
@@ -245,6 +431,13 @@ jobs:
             and (.metrics.audit_failures == 0)
             and (.metrics.leaderboard == $t)
           ' "$f" >/dev/null || { echo "score.json failed officiality/integrity verification" >&2; exit 1; }
+          if [[ "${TPOW_REQUIRE_CGROUP:-1}" == "1" ]]; then
+            jq -e '
+              (.cgroup.enabled == true)
+              and ([.trials[] | .cgroup_confined] | length > 0 and all)
+            ' "results/$TRACK/run.json" >/dev/null \
+              || { echo "run.json failed cgroup confinement verification (TPOW_REQUIRE_CGROUP=1)" >&2; exit 1; }
+          fi
           score="$(jq -er '.score' "$f")"
           echo "value=$score" >> "$GITHUB_OUTPUT"
           {
@@ -260,8 +453,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "score: $score"
 
-      - name: Write provenance
-        if: always()
+      # Stage verified outputs into fixed _upload/ paths so upload-artifact never
+      # interpolates ${{ inputs.track }} and never uploads stale cross-run files
+      # (Pass 4, CRIT-1 & MED-9).
+      - name: Write provenance and stage upload artifacts
+        id: stage_artifacts
+        if: always() && steps.clean.outputs.ok == 'true' && steps.stage.outputs.track_ok == 'true'
         shell: bash
         env:
           SUBMISSION_REF: ${{ github.ref }}
@@ -270,7 +467,11 @@ jobs:
           RUNNER_NAME: ${{ runner.name }}
         run: |
           set -euo pipefail
-          [[ -d trusted && "$TRACK" =~ ^[a-z0-9][a-z0-9-]*$ ]] || exit 0
+          case "$TRACK" in
+            h100-sxm|h100-nvl|h200-sxm|h100-sxm-gpucpu) ;;
+            *) exit 0 ;;
+          esac
+          [[ -d trusted ]] || exit 0
           out="trusted/results/$TRACK"
           mkdir -p "$out"
           sha_or_null() {
@@ -280,7 +481,13 @@ jobs:
           score_sha="$(sha_or_null "$out/score.json")"
           run_sha="$(sha_or_null "$out/run.json")"
           solver_bin_sha="$(jq -r '.solver_sha256 // empty' "$out/run.json" 2>/dev/null || true)"
-          cutlass_sha="$(git -C trusted/third_party/cutlass rev-parse HEAD 2>/dev/null || true)"
+          cutlass_dir="${TPOW_CUTLASS_DIR:-trusted/third_party/cutlass}"
+          cutlass_sha=""
+          if [[ -d "$cutlass_dir/.git" ]]; then
+            cutlass_sha="$(git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$cutlass_dir" rev-parse HEAD 2>/dev/null || true)"
+          elif [[ -f "$cutlass_dir/.tpow-cutlass-commit" ]]; then
+            cutlass_sha="$(cat "$cutlass_dir/.tpow-cutlass-commit" 2>/dev/null || true)"
+          fi
           jq -n \
             --arg track "$TRACK" \
             --arg harness_sha "${HARNESS_SHA:-}" \
@@ -311,29 +518,45 @@ jobs:
               timestamp_utc: $timestamp_utc
             }' > "$out/provenance.json"
 
+          rm -rf -- _upload
+          mkdir -p _upload/score _upload/run
+          if [[ -f "$out/score.json" ]]; then
+            cp -- "$out/score.json" _upload/score/score.json
+          fi
+          for f in run.json runner.txt provenance.json solver-manifest.sha256; do
+            if [[ -f "$out/$f" ]]; then
+              cp -- "$out/$f" "_upload/run/$f"
+            fi
+          done
+          echo "staged=true" >> "$GITHUB_OUTPUT"
+
       - name: Upload score
-        if: success()
+        if: success() && steps.stage_artifacts.outputs.staged == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: benchmark-score
-          path: trusted/results/${{ inputs.track }}/score.json
+          path: _upload/score/score.json
           if-no-files-found: error
           retention-days: 30
 
       - name: Upload run transcript
-        if: always()
+        if: always() && steps.stage_artifacts.outputs.staged == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: benchmark-run
-          path: |
-            trusted/results/${{ inputs.track }}/run.json
-            trusted/results/${{ inputs.track }}/runner.txt
-            trusted/results/${{ inputs.track }}/provenance.json
-            trusted/results/${{ inputs.track }}/solver-manifest.sha256
+          path: _upload/run
           if-no-files-found: warn
           retention-days: 90
 
       - name: Cleanup workspace
         if: always()
         shell: bash
-        run: rm -rf -- untrusted trusted/build
+        run: |
+          rm -rf -- untrusted _upload trusted/build trusted/results
+          if [[ -d trusted/.git ]]; then
+            git -C trusted checkout --force -- solvers 2>/dev/null || true
+            git -C trusted clean -ffdx -- solvers 2>/dev/null || true
+          fi
+          if [[ -n "${TPOW_CGROUP_PARENT:-}" && -d "${TPOW_CGROUP_PARENT}" ]]; then
+            find "${TPOW_CGROUP_PARENT}" -maxdepth 1 -mindepth 1 -type d -name 'tpow-*' -exec rmdir {} + 2>/dev/null || true
+          fi

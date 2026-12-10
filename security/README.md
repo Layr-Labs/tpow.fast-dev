@@ -6,6 +6,15 @@ The scripts under `analysis/` verify the cryptanalytic, algebraic, cost-model an
 
 The programs under `poc/` are attack proofs-of-concept written against the harness at the Pass 1 review commit (`31d5700`). All of them are blocked by the fixes in §10 of the security review and covered by regression tests in `tests/harness.rs`. They stay in the repository so anyone can re-run them against the current tree and confirm they fail.
 
+Automated Pass 2–4 security regression coverage lives across four test entry points:
+
+* `cargo test --release --locked` (`src/harness/` unit tests + `tests/harness.rs` + `src/bin/tpow-evil-solver.rs`): classic-BPF seccomp verification (`x86_64` and `aarch64` process, kernel-LPE `unshare`/`io_uring`/mount/ptrace/keyctl, and `AF_UNIX`-only socket rules), inherited-FD closure (`/proc/self/fd`), quiet stderr and quiet bad-`READY` non-leak, `/sys`/`/proc` masking and `--remount-ro /dev`, merged-`/usr` `TPOW_SANDBOX_HIDE` canonicalization, deadline clamping, cgroup controller truth, and protocol/audit integrity.
+* `tools/test-build-sandbox.sh`: H2 `.incbin`/`#include` bwrap rejection, H8 newline/leading-dash/UTF-8/symlink rejection, Pass 3–4 compile memory/disk/tmpfs caps, `TPOW_REQUIRE_CGROUP=1` fail-closed enforcement, FD closure, and GitHub Actions `::add-mask::` log-injection neutralization.
+* `python3 tools/check-repo.py`: workflow security linter (executor `@main` pinning, strict GitHub-hosted allowlist outside `workflow_call`, `pull_request_target` ban, `${{ }}` upload-artifact path ban, SHA-pinned Actions, git submodule check, explicit official leaderboard caps).
+* `tools/runner-preflight.sh --strict`: live host posture checks (unprivileged user, `bwrap` namespaces, fail-closed all-GPU `nvidia-smi` + `-acp 1`, cgroup v2 `+memory +pids`, RDMA/fabric, IPMI/USB-BMC, scheduler daemons, proxy-aware + IPv6/UDP egress, `sudo -n -l`, credentials, and kernel sysctls).
+
+For live multi-GPU host pre-launch verification (including active multi-GPU H5 poaching, CUDA + cgroup v2 `cudaMallocHost` OOM, post-escape pivot/persistence drills, and GitHub G1 dispatch rejection), see the **`RT-01`..`RT-13` verification matrix** in [`docs/RUNNER-HARDENING.md`](../docs/RUNNER-HARDENING.md#10-pre-launch-verification--red-team-matrix-rt-01rt-13-g12).
+
 | Path | Finding | What it checks |
 |---|---|---|
 | `analysis/q_and_activations.py` (+ `.out`) | §3.3 | Exact single-bit sensitivity proof (`top not in {0x00, 0xFF}`), weight-bit sensitivity, continued-fraction lattice (`50549`, `364789`, `2604072`) with unit-level failure rates, approximate-`c` tests, and full-width `tpow-v1` activation statistics (`chi2(4096)` critical value `4381.4`), validated bit-exactly against `tests/vectors/tpow-v1.json` first |

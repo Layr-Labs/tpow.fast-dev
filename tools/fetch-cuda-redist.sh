@@ -16,6 +16,15 @@ PKGS=(
   "libcublas/linux-x86_64/libcublas-linux-x86_64-12.8.4.1-archive.tar.xz:21718957c2cf000bacd69d36c95708a2319199e39e056f8b4f0f68e3b9f323bb"
 )
 
+# Pinned SHA-256 of extracted compiler executables from cuda_nvcc 12.8.93 above,
+# verified on every cache hit so a tampered cache keeping only the stamp file is rejected.
+PINNED_BINS=(
+  "bin/nvcc:59e4e55f9a38b78c590df1e28a69dad91052958f18a03868ca4a547c043fbba7"
+  "bin/ptxas:c960a4f238b17d5c5d3c01ad2bbc1ebd2c5aecc459cb4d223bff10b45f9b8fca"
+  "bin/cudafe++:55e0cf419d081730daf98bc94d8d32513fd8be78c5fb3adb0677c9bed1940a1e"
+  "nvvm/bin/cicc:411f568b8acb34a4d03285b554fa6c839956c47eba182290914c8576fa9eef66"
+)
+
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{print $1}'
@@ -36,11 +45,46 @@ sha256_stdin() {
   fi
 }
 
-STAMP="$(printf '%s\n' "${PKGS[@]}" | sha256_stdin)"
+verify_extracted_bins() {
+  local dir="$1"
+  local item rel want got full
+  for item in "${PINNED_BINS[@]}"; do
+    rel="${item%%:*}"
+    want="${item##*:}"
+    full="$dir/$rel"
+    if [[ -L "$full" || ! -f "$full" || ! -x "$full" ]]; then
+      echo "fetch-cuda-redist.sh: missing or invalid executable $full" >&2
+      return 1
+    fi
+    got="$(sha256_file "$full")"
+    if [[ "$got" != "$want" ]]; then
+      echo "fetch-cuda-redist.sh: SHA-256 mismatch for extracted $rel" >&2
+      echo "  expected: $want" >&2
+      echo "  got:      $got" >&2
+      return 1
+    fi
+  done
+}
+
+if [[ "$DEST" == "/" || -L "$DEST" ]]; then
+  echo "fetch-cuda-redist.sh: refusing destination '$DEST'" >&2
+  exit 1
+fi
+
+STAMP="$(printf '%s\n' "${PKGS[@]}" "${PINNED_BINS[@]}" | sha256_stdin)"
 STAMP_FILE="$DEST/.tpow-cuda-redist-stamp"
-if [[ -x "$DEST/bin/nvcc" && -f "$STAMP_FILE" && "$(cat "$STAMP_FILE")" == "$STAMP" ]]; then
-  echo "cuda redist already verified in $DEST"
-  exit 0
+if [[ -d "$DEST" && ! -L "$DEST" && -f "$STAMP_FILE" && "$(cat "$STAMP_FILE")" == "$STAMP" ]]; then
+  if verify_extracted_bins "$DEST"; then
+    echo "cuda redist already verified in $DEST"
+    exit 0
+  fi
+  echo "fetch-cuda-redist.sh: cached $DEST failed binary SHA-256 verification; refusing tampered cache" >&2
+  exit 1
+fi
+
+if [[ "${TPOW_OFFLINE_SETUP:-0}" == "1" ]]; then
+  echo "fetch-cuda-redist.sh: verified CUDA redist not found in $DEST and TPOW_OFFLINE_SETUP=1 forbids download" >&2
+  exit 1
 fi
 
 DEST_PARENT="$(dirname "$DEST")"
@@ -73,6 +117,7 @@ for entry in "${PKGS[@]}"; do
 done
 
 [[ -d "$STAGE/lib64" ]] || ln -s lib "$STAGE/lib64"
+verify_extracted_bins "$STAGE"
 printf '%s\n' "$STAMP" > "$STAGE/.tpow-cuda-redist-stamp"
 
 rm -rf -- "$DEST"

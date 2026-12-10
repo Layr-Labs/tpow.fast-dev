@@ -540,3 +540,286 @@ extern "C" int tpow_run(const uint8_t*, uint64_t first, uint64_t n, tpow_emit_fn
         );
     }
 }
+
+#[test]
+fn worker_runs_with_host_resource_limits() {
+    // Pass 3 (H15/H16): rlimits, read-only solver, scratch on a private tmpfs.
+    if !have_bwrap() {
+        eprintln!("skipping: bubblewrap not usable here");
+        return;
+    }
+    let d = tmpdir("hostlimits");
+    let lb = leaderboard(&d, &[("sandbox", "bwrap".into())]);
+    let (ok, text) = bench(&d, &lb, &evil("host-limits", &d));
+    assert!(ok, "{text}");
+    assert!(text.contains("host limits ok"), "{text}");
+}
+
+#[test]
+fn run_deadline_bounds_total_runtime() {
+    // Pass 3 (H17): a hanging worker cannot hold the host longer than the run deadline,
+    // even when the per-trial init timeout is much longer.
+    let d = tmpdir("deadline");
+    let lb = leaderboard(
+        &d,
+        &[("run_deadline_s", 2.into()), ("init_timeout_s", 120.into())],
+    );
+    let t = std::time::Instant::now();
+    let (ok, text) = bench(&d, &lb, &evil("hang-init", &d));
+    assert!(!ok);
+    assert!(text.contains("not READY within"), "{text}");
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(30),
+        "took {:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
+fn required_cgroup_fails_closed_without_parent() {
+    let d = tmpdir("cgreq");
+    let lb = leaderboard(&d, &[]);
+    let (ok, text) = bench_env(
+        &d,
+        &lb,
+        Path::new(CPU_SOLVER),
+        &[("TPOW_REQUIRE_CGROUP", "1")],
+    );
+    assert!(!ok);
+    assert!(text.contains("TPOW_CGROUP_PARENT is not set"), "{text}");
+    assert!(!d.join("score.json").exists());
+}
+
+/// A writable cgroup v2 directory for tests (TPOW_TEST_CGROUP_PARENT, else a
+/// child of the unified hierarchy when this process may create one).
+fn test_cgroup_parent(tag: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("TPOW_TEST_CGROUP_PARENT")
+        .map(PathBuf::from)
+        .or_else(|| {
+            ["/sys/fs/cgroup/unified", "/sys/fs/cgroup"]
+                .iter()
+                .map(PathBuf::from)
+                .find(|p| {
+                    p.join("cgroup.procs").is_file() && p.join("cgroup.subtree_control").is_file()
+                })
+        })?;
+    let dir = base.join(format!("tpow-test-{tag}-{}", std::process::id()));
+    std::fs::create_dir(&dir).ok()?;
+    Some(dir)
+}
+
+#[test]
+fn cgroup_confinement_runs_and_cleans_up() {
+    let Some(parent) = test_cgroup_parent("confine") else {
+        eprintln!("skipping: no writable cgroup v2 directory here");
+        return;
+    };
+    let d = tmpdir("cgroup");
+    let lb = leaderboard(&d, &[]);
+    let (ok, text) = bench_env(
+        &d,
+        &lb,
+        Path::new(CPU_SOLVER),
+        &[("TPOW_CGROUP_PARENT", parent.to_str().unwrap())],
+    );
+    // Read subtree_control BEFORE removing `parent` so controller truth checks
+    // match what the kernel actually delegated on this host.
+    let subtree =
+        std::fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap_or_default();
+    let expect_mem = subtree.split_whitespace().any(|c| c == "memory");
+    let expect_pids = subtree.split_whitespace().any(|c| c == "pids");
+    let expect_confined = expect_mem && expect_pids;
+    // Every per-worker cgroup must be gone afterwards.
+    let leftovers: Vec<_> = std::fs::read_dir(&parent)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("tpow-worker-"))
+        .collect();
+    let _ = std::fs::remove_dir(&parent);
+    assert!(ok, "{text}");
+    assert!(text.contains("cgroup      : "), "{text}");
+    assert!(
+        leftovers.is_empty(),
+        "leftover worker cgroups: {leftovers:?}"
+    );
+    let run: Value =
+        serde_json::from_str(&std::fs::read_to_string(d.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run["cgroup"]["directory_created"], true);
+    assert_eq!(run["cgroup"]["has_memory"], expect_mem);
+    assert_eq!(run["cgroup"]["has_pids"], expect_pids);
+    assert_eq!(run["cgroup"]["enabled"], expect_confined);
+    assert!(run["trials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["cgroup_confined"] == expect_confined));
+}
+
+// ── Pass 4 hardening regression tests ────────────────────────────────────────
+
+/// HIGH-1: inherited non-CLOEXEC FDs (such as benchmark.sh's writable FD 9
+/// flock lockfile) must never leak into the worker.
+#[test]
+fn inherited_fds_are_not_leaked_to_worker() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let d = tmpdir("fdleak");
+    let canary = d.join("host-lock.canary");
+    let canary_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&canary)
+        .unwrap();
+    let canary_raw = canary_file.as_raw_fd();
+    let lb = leaderboard(
+        &d,
+        &[
+            ("units_per_trial", 64.into()),
+            ("measured_trials", 1.into()),
+        ],
+    );
+    let solver = evil("fd-leak", &d);
+
+    let mut cmd = Command::new(BENCH);
+    cmd.args([
+        "--leaderboard",
+        lb.to_str().unwrap(),
+        "--solver",
+        solver.to_str().unwrap(),
+        "--out-dir",
+        d.to_str().unwrap(),
+    ]);
+    unsafe {
+        // Simulate `exec 9>"$LOCK"` in benchmark.sh: dup2 onto FD 9 WITHOUT FD_CLOEXEC.
+        cmd.pre_exec(move || {
+            if libc::dup2(canary_raw, 9) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(9, libc::F_SETFD, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    drop(canary_file);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "FD leak check failed: {text}");
+    assert!(text.contains("no leaked fds"), "{text}");
+    assert!(
+        std::fs::read(&canary).unwrap().is_empty(),
+        "worker wrote through inherited FD 9!"
+    );
+}
+
+/// MED-1: in quiet mode (`TPOW_QUIET_WORKER=1`), raw bytes from a malformed
+/// `READY` line must not leak into harness logs or `run.json`.
+#[test]
+fn quiet_mode_hides_bad_ready_payload() {
+    let d = tmpdir("quietready");
+    let lb = leaderboard(&d, &[]);
+    let (ok, text) = bench_env(
+        &d,
+        &lb,
+        &evil("bad-ready-secret", &d),
+        &[("TPOW_QUIET_WORKER", "1")],
+    );
+    assert!(!ok);
+    assert!(
+        !text.contains("READY-SECRET-CANARY-98765"),
+        "bad READY payload leaked to harness output: {text}"
+    );
+    assert!(
+        text.contains("suppressed: TPOW_QUIET_WORKER is set"),
+        "{text}"
+    );
+    let run_text = std::fs::read_to_string(d.join("run.json")).unwrap();
+    assert!(
+        !run_text.contains("READY-SECRET-CANARY-98765"),
+        "bad READY payload leaked into run.json: {run_text}"
+    );
+}
+
+/// MED-6: `run_timeout` must refresh `ctx.remaining()` after `worker::spawn()`
+/// so a long `tpow_init` + hanging `RUN` cannot overrun `run_deadline_s`.
+#[test]
+fn run_deadline_refreshes_after_init() {
+    let d = tmpdir("deadlinerefresh");
+    let lb = leaderboard(
+        &d,
+        &[
+            ("run_deadline_s", 5.into()),
+            ("init_timeout_s", 10.into()),
+            ("trial_timeout_s", 60.into()),
+            ("units_per_trial", 64.into()),
+            ("measured_trials", 1.into()),
+        ],
+    );
+    let t = std::time::Instant::now();
+    let (ok, text) = bench(&d, &lb, &evil("sleep-init-then-hang-run", &d));
+    let elapsed = t.elapsed();
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("exceeded timeout") || text.contains("exceeded run_deadline_s"),
+        "{text}"
+    );
+    // Init slept >= 1.5 s under a 5 s run_deadline_s, so the refreshed
+    // run_timeout must be strictly < 4.0 s (never stale ~5 s or 60 s).
+    if let Some(after) = text.split("exceeded timeout ").nth(1) {
+        let tok = after.split_whitespace().next().unwrap_or("");
+        if let Some(secs_str) = tok.strip_suffix('s') {
+            if let Ok(secs) = secs_str.parse::<f64>() {
+                assert!(
+                    secs < 4.0,
+                    "run_timeout was not refreshed after init (got {secs:.3}s): {text}"
+                );
+            }
+        }
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "run exceeded expected deadline bound: took {elapsed:?}\n{text}"
+    );
+}
+
+/// CRIT-2 / HIGH-2: runtime seccomp blocks `unshare`, `io_uring_setup`,
+/// `userfaultfd`, `bpf`, `ptrace`, and non-`AF_UNIX` sockets (`AF_VSOCK`,
+/// `AF_NETLINK`, `AF_INET`) while preserving `AF_UNIX` and threads.
+#[cfg(target_os = "linux")]
+#[test]
+fn seccomp_blocks_kernel_lpe_and_non_unix_sockets() {
+    let d = tmpdir("seccompprobe");
+    let lb = leaderboard(
+        &d,
+        &[
+            ("units_per_trial", 64.into()),
+            ("measured_trials", 1.into()),
+        ],
+    );
+    let (ok, text) = bench(&d, &lb, &evil("seccomp-probe", &d));
+    assert!(ok, "seccomp probe failed: {text}");
+    assert!(text.contains("seccomp probe ok"), "{text}");
+}
+
+/// LOW-5: `TPOW_ALLOW_FORK=1` must fail closed on official leaderboards rather
+/// than executing the untrusted binary without seccomp (checked before bwrap/OS).
+#[test]
+fn allow_fork_fails_fast_on_official_leaderboard() {
+    let d = tmpdir("allowforkofficial");
+    let lb = leaderboard(
+        &d,
+        &[("official", true.into()), ("sandbox", "bwrap".into())],
+    );
+    let (ok, text) = bench_env(&d, &lb, Path::new(CPU_SOLVER), &[("TPOW_ALLOW_FORK", "1")]);
+    assert!(!ok);
+    assert!(
+        text.contains("TPOW_ALLOW_FORK=1 is forbidden on official leaderboards"),
+        "{text}"
+    );
+}

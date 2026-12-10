@@ -4,6 +4,7 @@
 use serde::Serialize;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -269,16 +270,40 @@ pub struct TelemetrySummary {
     pub throttle_reasons_or: String,
 }
 
-/// Background `nvidia-smi -lms` sampler covering one timed window.
+/// Background `nvidia-smi -lms` sampler covering one timed window, plus
+/// optional periodic polling for foreign GPU contexts during the trial.
 pub struct Sampler {
     child: Child,
     rows: Arc<Mutex<Vec<Vec<String>>>>,
     reader: Option<std::thread::JoinHandle<()>>,
+    stop_flag: Arc<AtomicBool>,
+    foreign: Arc<Mutex<Vec<String>>>,
+    foreign_watcher: Option<std::thread::JoinHandle<()>>,
     stopped: bool,
 }
 
 impl Sampler {
     pub fn start(index: u32, period_ms: u32) -> Option<Sampler> {
+        Self::start_inner(index, period_ms, None)
+    }
+
+    /// Start GPU telemetry sampling and periodically poll all host GPUs for
+    /// contexts held by `worker_root_pid`'s process tree on any GPU other than
+    /// `selected_uuid` (closes the one-shot post-RUN `cudaDeviceReset` window).
+    pub fn start_monitored(
+        index: u32,
+        period_ms: u32,
+        worker_root_pid: i32,
+        selected_uuid: &str,
+    ) -> Option<Sampler> {
+        Self::start_inner(
+            index,
+            period_ms,
+            Some((worker_root_pid, selected_uuid.to_string())),
+        )
+    }
+
+    fn start_inner(index: u32, period_ms: u32, watch: Option<(i32, String)>) -> Option<Sampler> {
         let reason_field = throttle_reasons_field(index);
         let query_arg = format!(
             "--query-gpu=clocks.sm,clocks.mem,power.draw,temperature.gpu,utilization.gpu,{reason_field}"
@@ -305,10 +330,42 @@ impl Sampler {
                 }
             }
         });
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let foreign = Arc::new(Mutex::new(Vec::new()));
+        let foreign_watcher = watch.map(|(root_pid, selected_uuid)| {
+            let stop2 = stop_flag.clone();
+            let foreign2 = foreign.clone();
+            std::thread::spawn(move || {
+                while !stop2.load(Ordering::Relaxed) {
+                    if let Ok(pids) = super::procstat::tree_pids(root_pid) {
+                        if let Ok(found) = foreign_contexts(&pids, &selected_uuid) {
+                            if !found.is_empty() {
+                                let mut guard = foreign2.lock().unwrap();
+                                for entry in found {
+                                    if !guard.contains(&entry) {
+                                        guard.push(entry);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Sleep ~250 ms in short steps so shutdown joins promptly.
+                    for _ in 0..10 {
+                        if stop2.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            })
+        });
         Some(Sampler {
             child,
             rows,
             reader: Some(reader),
+            stop_flag,
+            foreign,
+            foreign_watcher,
             stopped: false,
         })
     }
@@ -316,15 +373,24 @@ impl Sampler {
     fn shutdown(&mut self) {
         if !self.stopped {
             self.stopped = true;
+            self.stop_flag.store(true, Ordering::Relaxed);
             let _ = self.child.kill();
             let _ = self.child.wait();
             if let Some(r) = self.reader.take() {
                 let _ = r.join();
             }
+            if let Some(w) = self.foreign_watcher.take() {
+                let _ = w.join();
+            }
         }
     }
 
-    pub fn stop(mut self) -> TelemetrySummary {
+    pub fn stop(self) -> TelemetrySummary {
+        self.stop_with_foreign().0
+    }
+
+    /// Stop sampling and return `(telemetry, foreign_contexts_seen_during_run)`.
+    pub fn stop_with_foreign(mut self) -> (TelemetrySummary, Vec<String>) {
         self.shutdown();
         let rows = self.rows.lock().unwrap();
         let col = |i: usize| -> Vec<f64> {
@@ -342,7 +408,7 @@ impl Sampler {
         }
         let fmax = |v: &[f64]| v.iter().cloned().fold(f64::NAN, f64::max);
         let fmin = |v: &[f64]| v.iter().cloned().fold(f64::NAN, f64::min);
-        TelemetrySummary {
+        let tel = TelemetrySummary {
             samples: rows.len(),
             sm_clock_mhz_mean: super::stats::mean(&sm),
             sm_clock_mhz_min: fmin(&sm),
@@ -352,7 +418,9 @@ impl Sampler {
             temp_c_max: fmax(&tc),
             utilization_pct_mean: super::stats::mean(&ut),
             throttle_reasons_or: format!("{reasons:#018x}"),
-        }
+        };
+        let foreign = self.foreign.lock().unwrap().clone();
+        (tel, foreign)
     }
 }
 

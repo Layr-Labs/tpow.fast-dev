@@ -219,6 +219,7 @@ Inside a four-layer stack with chip binding, continuous VRAM-occupancy proofs, a
 | [`docs/RESEARCH.md`](docs/RESEARCH.md) | Candidate selection, prior art, hardware roofline, attacks, and roadmap |
 | [`docs/HARNESS.md`](docs/HARNESS.md) | Harness architecture, timing, audits, sandbox, and threat table |
 | [`docs/SECURITY-REVIEW.md`](docs/SECURITY-REVIEW.md) | Cryptanalysis and harness red-team passes: methodology, findings, and fixes |
+| [`docs/RUNNER-HARDENING.md`](docs/RUNNER-HARDENING.md) | Operator runbook for ranked GPU runners: runner admission, ephemeral hosts, network isolation, resource confinement |
 | [`SECURITY.md`](SECURITY.md) | Vulnerability disclosure policy vs public algorithmic breaks |
 | [`security/`](security) | Analysis scripts and historical PoC attacks (all blocked by regression tests) |
 | [`src/`](src) | Rust reference (`spec`, `prg`, `model`, `kernels`), trusted harness (`harness/`, `bin/tpow-bench.rs`), CPU solver, and KAT tool |

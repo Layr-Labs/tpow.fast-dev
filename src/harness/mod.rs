@@ -4,6 +4,7 @@
 //! solver is a separate executable that runs in a sandbox and talks to us
 //! over pipes (see `crate::protocol` and docs/HARNESS.md).
 
+pub mod cgroup;
 pub mod config;
 pub mod gpu;
 pub mod procstat;

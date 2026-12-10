@@ -6,6 +6,8 @@ name: CI
 
 on:
   push:
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
 
@@ -33,7 +35,7 @@ jobs:
           shellcheck -S warning \
             setup.sh benchmark.sh \
             tools/build-solver.sh tools/fetch-cutlass.sh tools/fetch-cuda-redist.sh \
-            tools/test-build-sandbox.sh tools/run-host-test.sh \
+            tools/test-build-sandbox.sh tools/run-host-test.sh tools/runner-preflight.sh \
             security/poc/run_cpu_budget_bypass.sh security/poc/runtime_exfil_worker.sh
 
       - name: Install rustfmt & clippy components
@@ -62,6 +64,11 @@ jobs:
 
       - name: Allow unprivileged user namespaces (for bubblewrap)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      # Smoke test of the ranked host checks (non-strict: a hosted runner is not
+      # an isolated GPU host, so posture checks only warn here).
+      - name: Runner preflight script (smoke)
+        run: tools/runner-preflight.sh
 
       - name: Rust tests (reference, kernels, harness self-tests)
         run: cargo test --release --locked

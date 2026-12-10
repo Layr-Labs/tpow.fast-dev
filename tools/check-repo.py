@@ -21,6 +21,20 @@ TRACK_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 SHA_PIN_RE = re.compile(r"^[^/\s]+/[^@\s]+@[0-9a-f]{40}$")
 EXPR_RE = re.compile(r"\$\{\{.*?\}\}", re.DOTALL)
+DISALLOWED_SOLVER_SEGMENTS = {"", ".", "..", ".git", ".gitattributes", ".gitmodules"}
+
+# Strict allowlist of GitHub-hosted runner labels permitted in non-workflow_call
+# workflows. Any other string (including custom labels such as "tpow-h100-sxm"),
+# list, dict (runner group), or expression is treated as self-hosted (Pass 4, HIGH-9).
+GITHUB_HOSTED_RUNNERS = {
+    "ubuntu-24.04",
+    "ubuntu-22.04",
+    "ubuntu-latest",
+    "ubuntu-24.04-arm",
+    "macos-14",
+    "macos-15",
+    "macos-latest",
+}
 
 LEADERBOARD_KEYS = {
     "name",
@@ -41,7 +55,71 @@ LEADERBOARD_KEYS = {
     "sandbox_user_namespace",
     "official",
     "cuda_arch",
+    "run_deadline_s",
+    "worker_memory_max_bytes",
+    "worker_pids_max",
 }
+
+# The ranked GPU executor is called at the default branch of THIS repository,
+# never at a local (./) path, which would resolve to the dispatched submission
+# ref (docs/SECURITY-REVIEW.md Pass 3, H18).
+EXECUTOR_PATH = ".github/workflows/benchmark-gpu.yml"
+EXECUTOR_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/\.github/workflows/benchmark-gpu\.yml@main$")
+
+
+def _is_int(val) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def expected_repo() -> str | None:
+    """owner/repo this checkout belongs to (GITHUB_REPOSITORY in CI, else git origin)."""
+    env = os.environ.get("GITHUB_REPOSITORY")
+    if env:
+        return env
+    try:
+        url = subprocess.run(
+            ["git", "-C", str(ROOT), "remote", "get-url", "origin"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except Exception:
+        return None
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
+    return m.group(1) if m else None
+
+
+def _get_on_block(data: dict):
+    # YAML 1.1 parsers (PyYAML and Ruby Psych) parse unquoted `on:` as boolean True;
+    # JSON serialization in Ruby turns boolean key `true` into string `"true"`.
+    if "on" in data:
+        return data["on"]
+    if True in data:
+        return data[True]
+    if "true" in data:
+        return data["true"]
+    return None
+
+
+def _triggers(data: dict) -> set[str]:
+    on_block = _get_on_block(data)
+    if isinstance(on_block, str):
+        return {on_block}
+    if isinstance(on_block, list):
+        return {str(x) for x in on_block}
+    if isinstance(on_block, dict):
+        return {str(k) for k in on_block.keys()}
+    return set()
+
+
+def _self_hosted(job: dict) -> bool:
+    if "runs-on" not in job:
+        return False  # reusable workflow caller (`uses:`) has no runs-on
+    runs_on = job.get("runs-on")
+    if isinstance(runs_on, str):
+        return runs_on not in GITHUB_HOSTED_RUNNERS
+    # Lists, runner-group mappings, expressions, or anything outside the explicit
+    # GitHub-hosted allowlist are treated as self-hosted.
+    return True
+
 
 GPU_REQ_KEYS = {
     "name_must_contain",
@@ -57,6 +135,7 @@ REQUIRED_EXECUTABLES = [
     "setup.sh",
     "benchmark.sh",
     "tools/build-solver.sh",
+    "tools/runner-preflight.sh",
     "tools/fetch-cutlass.sh",
     "tools/fetch-cuda-redist.sh",
     "tools/test-build-sandbox.sh",
@@ -68,19 +147,25 @@ def err(msg: str) -> None:
     ERRORS.append(msg)
 
 
-def load_yaml(path: Path):
-    try:
-        import yaml  # type: ignore
+def load_yaml(path: Path, *, force_ruby: bool = False):
+    if not force_ruby:
+        try:
+            import yaml  # type: ignore
 
-        with path.open(encoding="utf-8") as f:
-            return yaml.safe_load(f)
-    except ImportError:
-        pass
+            with path.open(encoding="utf-8") as f:
+                return yaml.safe_load(f)
+        except ImportError:
+            pass
 
     ruby = shutil.which("ruby")
     if ruby:
+        ruby_script = (
+            'd = YAML.safe_load(File.read(ARGV[0]), aliases: false); '
+            'd["on"] = d.delete(true) if d.is_a?(Hash) && d.key?(true) && !d.key?("on"); '
+            'puts JSON.generate(d)'
+        )
         proc = subprocess.run(
-            [ruby, "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: false))", str(path)],
+            [ruby, "-ryaml", "-rjson", "-e", ruby_script, str(path)],
             capture_output=True,
             text=True,
         )
@@ -93,11 +178,32 @@ def load_yaml(path: Path):
     return None
 
 
+def _check_solver_git_modes(rel_dir: Path) -> None:
+    """Verify git tree and index contain only regular blobs (no 120000 symlinks or 160000 submodules)."""
+    if not (ROOT / ".git").exists():
+        return
+    rel_posix = rel_dir.as_posix()
+    for cmd_label, cmd in (
+        ("git ls-tree", ["git", "-C", str(ROOT), "ls-tree", "-r", "-z", "HEAD", "--", rel_posix]),
+        ("git ls-files", ["git", "-C", str(ROOT), "ls-files", "--stage", "-z", "--", rel_posix]),
+    ):
+        proc = subprocess.run(cmd, capture_output=True)
+        if proc.returncode != 0:
+            continue
+        for rec in proc.stdout.split(b"\x00"):
+            if not rec:
+                continue
+            mode = rec.split(b" ", 1)[0].decode("ascii", errors="replace")
+            if mode not in ("100644", "100755"):
+                err(f"{rel_dir}: {cmd_label} found disallowed git mode {mode!r} (symlinks/submodules forbidden)")
+
+
 def check_solver_tree(solver_dir: Path, max_bytes: int | None = None) -> None:
     rel_dir = solver_dir.relative_to(ROOT)
     if solver_dir.is_symlink() or not solver_dir.is_dir():
         err(f"{rel_dir}: missing or is a symlink")
         return
+    _check_solver_git_modes(rel_dir)
     total_bytes = 0
     file_count = 0
     top_sources = []
@@ -113,7 +219,7 @@ def check_solver_tree(solver_dir: Path, max_bytes: int | None = None) -> None:
             if not SAFE_PATH_RE.match(rel):
                 err(f"{p.relative_to(ROOT)}: disallowed character in path")
             for seg in rel.split("/"):
-                if seg in ("", ".", "..") or seg.startswith("-"):
+                if seg in DISALLOWED_SOLVER_SEGMENTS or seg.startswith("-"):
                     err(f"{p.relative_to(ROOT)}: disallowed path segment {seg!r}")
             if stat.S_ISREG(st.st_mode):
                 total_bytes += st.st_size
@@ -138,6 +244,35 @@ def _check_permissions(perms, ctx: str) -> None:
         err(f"{ctx}: unexpected permissions {sorted(perms.keys())} (expected only 'contents')")
 
 
+def _check_executor_invariants(rel: Path, data: dict) -> None:
+    """Enforce Pass 4 security invariants on benchmark-gpu.yml (CRIT-1, HIGH-3)."""
+    on_block = _get_on_block(data)
+    wc = on_block.get("workflow_call") if isinstance(on_block, dict) else None
+    inputs = (wc.get("inputs") or {}) if isinstance(wc, dict) else {}
+    if "runs_on" in inputs:
+        err(f"{rel}: workflow_call must not accept caller-controlled runs_on input (CRIT-1)")
+
+    jobs = data.get("jobs") or {}
+    bench = jobs.get("benchmark")
+    if not isinstance(bench, dict):
+        err(f"{rel}: missing 'benchmark' job")
+        return
+
+    job_if = bench.get("if")
+    if not isinstance(job_if, str) or "workflow_dispatch" not in job_if or "inputs.track" not in job_if:
+        err(f"{rel}: job 'benchmark' must declare a job-level if: gating workflow_dispatch and inputs.track (CRIT-1)")
+
+    if not isinstance(bench.get("concurrency"), dict) or not bench["concurrency"].get("group"):
+        err(f"{rel}: job 'benchmark' must declare shared-host concurrency (CRIT-1/OP-4)")
+
+    job_env = bench.get("env") or {}
+    if isinstance(job_env, dict):
+        for var in ("TPOW_REQUIRE_CGROUP", "TPOW_PREFLIGHT_STRICT"):
+            val = job_env.get(var)
+            if isinstance(val, str) and "vars." in val:
+                err(f"{rel}: job env must not bind {var} directly to vars.* (clobbers host env to '' on upstream copies, HIGH-3)")
+
+
 def check_workflows() -> dict[str, dict]:
     wf_dir = ROOT / ".github" / "workflows"
     parsed: dict[str, dict] = {}
@@ -154,13 +289,10 @@ def check_workflows() -> dict[str, dict]:
             continue
         parsed[wf.name] = data
 
-        # Note: YAML 1.1 parsers (PyYAML) parse unquoted `on:` as boolean True.
-        on_block = data.get("on", data.get(True))
-        if isinstance(on_block, dict) and "pull_request_target" in on_block:
-            err(f"{rel}: pull_request_target is forbidden")
-        elif isinstance(on_block, list) and "pull_request_target" in on_block:
-            err(f"{rel}: pull_request_target is forbidden")
-        elif on_block == "pull_request_target":
+        trig = _triggers(data)
+        if not trig:
+            err(f"{rel}: workflow has no triggers (missing 'on:' block)")
+        if "pull_request_target" in trig:
             err(f"{rel}: pull_request_target is forbidden")
 
         perms = data.get("permissions")
@@ -170,6 +302,9 @@ def check_workflows() -> dict[str, dict]:
             _check_permissions(perms, f"{rel} (top-level)")
             if isinstance(perms, dict) and set(perms.keys()) != {"contents"}:
                 err(f"{rel}: top-level permissions must be exactly {{contents: read}}, got {sorted(perms.keys())}")
+
+        if wf.name == "benchmark-gpu.yml":
+            _check_executor_invariants(rel, data)
 
         jobs = data.get("jobs")
         if not isinstance(jobs, dict) or not jobs:
@@ -182,6 +317,21 @@ def check_workflows() -> dict[str, dict]:
             if "permissions" in job:
                 _check_permissions(job["permissions"], f"{rel} (job {job_name})")
             job_uses = job.get("uses")
+            # Self-hosted runners execute untrusted solver code: they may only be
+            # reached through the executor (workflow_call), never from push/PR events.
+            if _self_hosted(job) and trig != {"workflow_call"}:
+                err(f"{rel} (job {job_name}): self-hosted jobs are only allowed in the workflow_call executor (triggers: {sorted(trig)})")
+            if isinstance(job_uses, str) and EXECUTOR_PATH in job_uses:
+                if trig != {"workflow_dispatch"}:
+                    err(f"{rel}: workflows calling the GPU executor must trigger only on workflow_dispatch (got {sorted(trig)})")
+                m = EXECUTOR_RE.match(job_uses)
+                if not m:
+                    err(f"{rel} (job {job_name}): GPU executor must be called as <owner>/<repo>/{EXECUTOR_PATH}@main, got {job_uses!r} (H18)")
+                else:
+                    repo = expected_repo()
+                    if repo and m.group(1).lower() != repo.lower():
+                        err(f"{rel} (job {job_name}): GPU executor points at {m.group(1)!r} but this repository is {repo!r}; rewrite the owner/repo in every benchmark-<track>.yml")
+                continue
             if isinstance(job_uses, str) and not job_uses.startswith("./.github/workflows/"):
                 if not SHA_PIN_RE.match(job_uses):
                     err(f"{rel} (job {job_name}): reusable workflow {job_uses!r} is not SHA-pinned")
@@ -192,6 +342,13 @@ def check_workflows() -> dict[str, dict]:
                 if isinstance(step_uses, str) and not step_uses.startswith("./"):
                     if not SHA_PIN_RE.match(step_uses):
                         err(f"{rel} (job {job_name} step {idx}): action {step_uses!r} must be pinned to a 40-hex commit SHA")
+                if isinstance(step_uses, str) and step_uses.startswith("actions/upload-artifact@"):
+                    upload_path = (step.get("with") or {}).get("path")
+                    if isinstance(upload_path, str) and EXPR_RE.search(upload_path):
+                        err(
+                            f"{rel} (job {job_name} step {idx} {step.get('name', '')!r}): "
+                            "upload-artifact path must not interpolate ${{ }} expressions (CRIT-1)"
+                        )
                 run_block = step.get("run")
                 if isinstance(run_block, str):
                     if EXPR_RE.search(run_block):
@@ -226,15 +383,25 @@ def check_leaderboards() -> dict[str, dict]:
             err(f"{rel}: unknown function {data.get('function')!r}")
         if data.get("sandbox") not in ("bwrap", "auto"):
             err(f"{rel}: invalid sandbox {data.get('sandbox')!r}")
-        if data.get("official") is True and data.get("sandbox") != "bwrap":
-            err(f"{rel}: official leaderboard must require sandbox='bwrap'")
-        if not isinstance(data.get("units_per_trial"), int) or data["units_per_trial"] < 2:
+        if data.get("official") is True:
+            if data.get("sandbox") != "bwrap":
+                err(f"{rel}: official leaderboard must require sandbox='bwrap'")
+            deadline = data.get("run_deadline_s")
+            if not _is_int(deadline) or not (60 <= deadline <= 3600):
+                err(f"{rel}: official leaderboard must declare run_deadline_s in [60, 3600], got {deadline!r}")
+            mem_max = data.get("worker_memory_max_bytes")
+            if not _is_int(mem_max) or not ((1 << 30) <= mem_max <= (128 << 30)):
+                err(f"{rel}: official leaderboard must declare worker_memory_max_bytes in [1 GiB, 128 GiB], got {mem_max!r}")
+            pids_max = data.get("worker_pids_max")
+            if not _is_int(pids_max) or not (16 <= pids_max <= 4096):
+                err(f"{rel}: official leaderboard must declare worker_pids_max in [16, 4096], got {pids_max!r}")
+        if not _is_int(data.get("units_per_trial")) or data["units_per_trial"] < 2:
             err(f"{rel}: units_per_trial must be >= 2")
-        if not isinstance(data.get("conformance_units"), int) or data["conformance_units"] < 1:
+        if not _is_int(data.get("conformance_units")) or data["conformance_units"] < 1:
             err(f"{rel}: conformance_units must be >= 1")
-        if not isinstance(data.get("measured_trials"), int) or data["measured_trials"] < 1:
+        if not _is_int(data.get("measured_trials")) or data["measured_trials"] < 1:
             err(f"{rel}: measured_trials must be >= 1")
-        if not isinstance(data.get("audit_samples_per_trial"), int) or data["audit_samples_per_trial"] < 1:
+        if not _is_int(data.get("audit_samples_per_trial")) or data["audit_samples_per_trial"] < 1:
             err(f"{rel}: audit_samples_per_trial must be >= 1")
         if data.get("gpu") is not None:
             gpu = data["gpu"]
@@ -283,7 +450,7 @@ def check_benchmark_json(lbs: dict[str, dict], workflows: dict[str, dict]) -> No
         if t.get("direction") != "+":
             err(f"benchmark.json ({name}): direction must be '+'")
         max_bytes = t.get("maxSubmissionBytes")
-        if not isinstance(max_bytes, int) or max_bytes <= 0:
+        if not _is_int(max_bytes) or max_bytes <= 0:
             err(f"benchmark.json ({name}): maxSubmissionBytes must be a positive integer")
             max_bytes = None
 
@@ -313,11 +480,17 @@ def check_benchmark_json(lbs: dict[str, dict], workflows: dict[str, dict]) -> No
             err(f"benchmark.json ({name}): missing workflow .github/workflows/{wf_name}")
         else:
             wf = workflows[wf_name]
-            bench_job = (wf.get("jobs") or {}).get("benchmark") or {}
-            if bench_job.get("uses") != "./.github/workflows/benchmark-gpu.yml":
-                err(f".github/workflows/{wf_name}: must call ./.github/workflows/benchmark-gpu.yml")
-            if (bench_job.get("with") or {}).get("track") != name:
+            wf_jobs = wf.get("jobs") or {}
+            if set(wf_jobs.keys()) != {"benchmark"}:
+                err(f".github/workflows/{wf_name}: must define only the single 'benchmark' job, got {sorted(wf_jobs.keys())}")
+            bench_job = wf_jobs.get("benchmark") or {}
+            if not EXECUTOR_RE.match(str(bench_job.get("uses") or "")):
+                err(f".github/workflows/{wf_name}: must call <owner>/<repo>/{EXECUTOR_PATH}@main")
+            with_block = bench_job.get("with") or {}
+            if with_block.get("track") != name:
                 err(f".github/workflows/{wf_name}: with.track must equal {name!r}")
+            if "runs_on" in with_block:
+                err(f".github/workflows/{wf_name}: must not pass runs_on (derived internally by benchmark-gpu.yml)")
 
         check_solver_tree(ROOT / "solvers" / name, max_bytes=max_bytes)
 
@@ -361,9 +534,12 @@ def main() -> int:
     workflows = check_workflows()
     lbs = check_leaderboards()
     check_benchmark_json(lbs, workflows)
-    for d in sorted((ROOT / "solvers").iterdir()):
-        if d.is_dir():
-            check_solver_tree(d)
+    solvers_root = ROOT / "solvers"
+    for entry in sorted(solvers_root.iterdir()):
+        if entry.is_symlink() or not entry.is_dir():
+            err(f"{entry.relative_to(ROOT)}: unexpected non-directory or symlink under solvers/")
+        else:
+            check_solver_tree(entry)
     check_vectors()
     check_supply_chain_pins()
     check_executables()

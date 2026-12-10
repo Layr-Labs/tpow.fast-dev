@@ -49,6 +49,11 @@ while [[ $# -gt 0 ]]; do
       GPU_IDX="$2"; ARGS+=("$1" "$2"); shift 2 ;;
     --gpu-index=*)
       GPU_IDX="${1#--gpu-index=}"; ARGS+=("$1"); shift ;;
+    --note|--beacon|--out-dir|--units|--warmup|--trials|--audit|--leaderboard|--solver)
+      [[ $# -ge 2 ]] || { echo "benchmark.sh: $1 requires an argument" >&2; exit 2; }
+      ARGS+=("$1" "$2"); shift 2 ;;
+    --note=*|--beacon=*|--out-dir=*|--units=*|--warmup=*|--trials=*|--audit=*|--leaderboard=*|--solver=*)
+      ARGS+=("$1"); shift ;;
     *) ARGS+=("$1"); shift ;;
   esac
 done
@@ -118,9 +123,10 @@ fi
 BEACON_ARGS=()
 DRAND_CHAIN="52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"
 for host in api.drand.sh api2.drand.sh api3.drand.sh; do
-  if curl --proto '=https' --tlsv1.2 -fsS --connect-timeout 3 --max-time 5 \
+  if curl --proto '=https' --tlsv1.2 -fsS --connect-timeout 3 --max-time 5 --max-filesize 65536 \
        "https://${host}/${DRAND_CHAIN}/public/latest" \
        -o "$BUILD/beacon.json" 2>/dev/null \
+     && [[ "$(wc -c < "$BUILD/beacon.json" | tr -d '[:space:]')" -le 65536 ]] \
      && jq -e '(.round | type == "number" and . > 0) and (.randomness | type == "string" and test("^[0-9a-fA-F]{64}$"))' \
           "$BUILD/beacon.json" >/dev/null 2>&1; then
     BEACON_ARGS=(--beacon "$BUILD/beacon.json")
@@ -131,6 +137,7 @@ done
 
 # 5. On GPU tracks, serialise runs on this GPU with flock; CPU-only dev tracks
 # need no GPU lock (and run cleanly on macOS where flock is absent).
+LOCK_HELD=0
 if [[ -n "$ARCH" ]]; then
   if command -v flock >/dev/null 2>&1; then
     LOCK="${TPOW_LOCK_FILE:-${TPOW_LOCK_DIR:-/tmp}/tpow-gpu-${GPU_IDX}-uid$(id -u).lock}"
@@ -139,6 +146,7 @@ if [[ -n "$ARCH" ]]; then
     exec 9>"$LOCK"
     umask "$old_umask"
     flock 9
+    LOCK_HELD=1
   elif [[ "$OFFICIAL" == "true" ]]; then
     echo "benchmark.sh: flock is required for official GPU track $TRACK" >&2
     exit 1
@@ -147,5 +155,12 @@ if [[ -n "$ARCH" ]]; then
   fi
 fi
 
-./target/release/tpow-bench --leaderboard "$LB" --solver "$SOLVER" --out-dir "$OUT" \
-  ${BEACON_ARGS[@]+"${BEACON_ARGS[@]}"} ${ARGS[@]+"${ARGS[@]}"}
+# Close FD 9 in tpow-bench (and its sandboxed workers) while keeping it open in
+# benchmark.sh so the GPU flock stays held until tpow-bench exits (Pass 4).
+if [[ $LOCK_HELD -eq 1 ]]; then
+  ./target/release/tpow-bench --leaderboard "$LB" --solver "$SOLVER" --out-dir "$OUT" \
+    ${BEACON_ARGS[@]+"${BEACON_ARGS[@]}"} ${ARGS[@]+"${ARGS[@]}"} 9>&-
+else
+  ./target/release/tpow-bench --leaderboard "$LB" --solver "$SOLVER" --out-dir "$OUT" \
+    ${BEACON_ARGS[@]+"${BEACON_ARGS[@]}"} ${ARGS[@]+"${ARGS[@]}"}
+fi

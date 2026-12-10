@@ -1,10 +1,76 @@
-//! Harness-private randomness, read straight from the OS.
+//! Harness-private randomness, read straight from the OS (`getrandom(2)` on
+//! Linux to avoid FD dependence and guarantee CRNG init; `/dev/urandom` on
+//! non-Linux dev hosts).
 
 use std::collections::{BTreeSet, HashSet};
+#[cfg(not(target_os = "linux"))]
 use std::io::{BufReader, Read};
 
+#[cfg(target_os = "linux")]
+fn fill_os_random(mut buf: &mut [u8]) {
+    while !buf.is_empty() {
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_getrandom,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0 as libc::c_uint,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("getrandom failed: {err}");
+        }
+        assert!(rc > 0, "getrandom returned 0 bytes");
+        buf = &mut buf[rc as usize..];
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct OsStream {
+    buf: [u8; 4096],
+    pos: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl OsStream {
+    fn open() -> Self {
+        Self {
+            buf: [0u8; 4096],
+            pos: 4096,
+        }
+    }
+
+    fn u64(&mut self) -> u64 {
+        if self.pos + 8 > self.buf.len() {
+            fill_os_random(&mut self.buf);
+            self.pos = 0;
+        }
+        let b: [u8; 8] = self.buf[self.pos..self.pos + 8].try_into().unwrap();
+        self.pos += 8;
+        u64::from_le_bytes(b)
+    }
+
+    /// Uniform u64 in [0, n) by rejection sampling.
+    fn below(&mut self, n: u64) -> u64 {
+        assert!(n > 0);
+        let zone = u64::MAX - (u64::MAX % n);
+        loop {
+            let v = self.u64();
+            if v < zone {
+                return v % n;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 struct OsStream(BufReader<std::fs::File>);
 
+#[cfg(not(target_os = "linux"))]
 impl OsStream {
     fn open() -> Self {
         let f = std::fs::File::open("/dev/urandom").expect("cannot open /dev/urandom");
@@ -32,6 +98,9 @@ impl OsStream {
 
 pub fn os_random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
+    #[cfg(target_os = "linux")]
+    fill_os_random(&mut b);
+    #[cfg(not(target_os = "linux"))]
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut b))
         .expect("cannot read /dev/urandom");

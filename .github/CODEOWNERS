@@ -1,0 +1,19 @@
+# Maintainer review required for every trusted harness, sandbox, CI, supply-chain,
+# specification, and leaderboard file (docs/RUNNER-HARDENING.md G2).
+# Upstream repository copies should update the owner handle(s)/team(s)
+# below and enable "Require review from Code Owners" in branch protection on main.
+
+/.github/            @AbdelStark
+/src/                @AbdelStark
+/worker/             @AbdelStark
+/tools/              @AbdelStark
+/leaderboards/       @AbdelStark
+/setup.sh            @AbdelStark
+/benchmark.sh        @AbdelStark
+/benchmark.json      @AbdelStark
+/Cargo.toml          @AbdelStark
+/Cargo.lock          @AbdelStark
+/rust-toolchain.toml @AbdelStark
+/SPEC.md             @AbdelStark
+/reference/          @AbdelStark
+/tests/              @AbdelStark

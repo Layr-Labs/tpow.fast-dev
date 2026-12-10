@@ -123,15 +123,52 @@ fn sha256_file(p: &Path) -> String {
         .unwrap_or_else(|_| "unreadable".into())
 }
 
+/// Maximum accepted size of a drand beacon JSON file (matches `benchmark.sh`'s
+/// `curl --max-filesize 65536`).
+const MAX_BEACON_BYTES: u64 = 65_536;
+
 /// Beacon round + 32-byte randomness from a drand `public/latest` JSON.
-/// Returns `(round, randomness, raw_json, valid)`.
+/// Returns `(round, randomness, sanitized_json, valid)`.
+///
+/// Caps file size at `MAX_BEACON_BYTES` and retains only validated fields
+/// (`round`, `randomness`, optional hex `signature`) so an untrusted or
+/// oversized response cannot bloat harness memory or `run.json`.
 fn load_beacon(path: &Option<String>) -> (u64, [u8; 32], Value, bool) {
     let Some(p) = path else {
         return (0, [0u8; 32], Value::Null, false);
     };
-    let parsed = std::fs::read_to_string(p)
+    use std::io::Read;
+    let file = match std::fs::File::open(p) {
+        Ok(f) => f,
+        Err(_) => {
+            eprintln!("warning: could not read beacon file {p}; using none");
+            return (0, [0u8; 32], Value::Null, false);
+        }
+    };
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > MAX_BEACON_BYTES {
+            eprintln!(
+                "warning: beacon file {p} exceeds {MAX_BEACON_BYTES} bytes ({}); using none",
+                meta.len()
+            );
+            return (0, [0u8; 32], Value::Null, false);
+        }
+    }
+    let mut raw = Vec::new();
+    if file
+        .take(MAX_BEACON_BYTES + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.len() as u64 > MAX_BEACON_BYTES
+    {
+        eprintln!(
+            "warning: beacon file {p} unreadable or exceeds {MAX_BEACON_BYTES} bytes; using none"
+        );
+        return (0, [0u8; 32], Value::Null, false);
+    }
+    let parsed = std::str::from_utf8(&raw)
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        .and_then(|t| serde_json::from_str::<Value>(t).ok());
     match parsed {
         Some(v) => {
             let round = v["round"].as_u64().unwrap_or(0);
@@ -140,7 +177,25 @@ fn load_beacon(path: &Option<String>) -> (u64, [u8; 32], Value, bool) {
                 .and_then(|s| from_hex(s).ok())
                 .filter(|b| b.len() == 32);
             match rnd {
-                Some(b) if round > 0 => (round, b.try_into().unwrap(), v, true),
+                Some(b) if round > 0 => {
+                    let arr: [u8; 32] = b.try_into().unwrap();
+                    let sig = v["signature"]
+                        .as_str()
+                        .filter(|s| s.len() <= 512 && from_hex(s).is_ok())
+                        .map(str::to_ascii_lowercase);
+                    let sanitized = match sig {
+                        Some(s) => json!({
+                            "round": round,
+                            "randomness": to_hex(&arr),
+                            "signature": s,
+                        }),
+                        None => json!({
+                            "round": round,
+                            "randomness": to_hex(&arr),
+                        }),
+                    };
+                    (round, arr, sanitized, true)
+                }
                 _ => {
                     eprintln!(
                         "warning: beacon file {p} missing positive round or 32-byte randomness; using none"
@@ -150,7 +205,7 @@ fn load_beacon(path: &Option<String>) -> (u64, [u8; 32], Value, bool) {
             }
         }
         None => {
-            eprintln!("warning: could not read beacon file {p}; using none");
+            eprintln!("warning: could not parse beacon file {p}; using none");
             (0, [0u8; 32], Value::Null, false)
         }
     }
@@ -217,6 +272,16 @@ struct Ctx {
     seccomp_active: bool,
     quiet_stderr: bool,
     results_tsv: PathBuf,
+    cgroup: tpow::harness::cgroup::CgroupConfig,
+    /// Start of the run; everything must finish within `lb.run_deadline_s` (H17).
+    started: std::time::Instant,
+}
+
+impl Ctx {
+    /// Time left before `run_deadline_s`; fails the run once it is exhausted.
+    fn remaining(&self) -> Option<Duration> {
+        Duration::from_secs(self.lb.run_deadline_s).checked_sub(self.started.elapsed())
+    }
 }
 
 fn fail(ctx: &Ctx, reason: &str, report: &mut Value) -> ! {
@@ -288,6 +353,8 @@ fn allow_fork() -> bool {
 }
 
 fn setup_for<'a>(ctx: &'a Ctx, label: &str) -> WorkerSetup<'a> {
+    // Never let a single worker outlive the whole-run deadline (H17).
+    let left = ctx.remaining().unwrap_or(Duration::from_millis(1));
     WorkerSetup {
         solver: &ctx.args.solver,
         params: ctx.params,
@@ -295,12 +362,19 @@ fn setup_for<'a>(ctx: &'a Ctx, label: &str) -> WorkerSetup<'a> {
         gpu_minor: ctx.gpu.as_ref().and_then(|g| g.device_minor),
         use_bwrap: ctx.use_bwrap,
         user_namespace: ctx.lb.sandbox_user_namespace,
-        init_timeout: Duration::from_secs(ctx.lb.init_timeout_s),
-        run_timeout: Duration::from_secs(ctx.lb.trial_timeout_s),
+        init_timeout: Duration::from_secs(ctx.lb.init_timeout_s).min(left),
         stderr_prefix: format!("[worker:{label}]"),
         forbid_processes: ctx.seccomp_active,
         quiet_stderr: ctx.quiet_stderr,
+        cgroup: Some(&ctx.cgroup),
     }
+}
+
+/// Freshly clamp `trial_timeout_s` against the remaining `run_deadline_s`
+/// right before `RUN`, after `worker::spawn()` and `thermal_gate()` finish.
+fn refreshed_run_timeout(ctx: &Ctx) -> Option<Duration> {
+    ctx.remaining()
+        .map(|left| Duration::from_secs(ctx.lb.trial_timeout_s).min(left))
 }
 
 /// Compare solver digests against the reference on `indices`; returns mismatches.
@@ -354,6 +428,10 @@ fn main() {
         eprintln!("tpow-bench: --trials must be >= 1 (got 0)");
         std::process::exit(2)
     }
+    if n_warm.checked_add(n_meas).is_none() {
+        eprintln!("tpow-bench: --warmup ({n_warm}) + --trials ({n_meas}) overflows u32");
+        std::process::exit(2)
+    }
     if MAX_FIRST_UNIT as u128 + n_units as u128 > params.unit_limit() as u128 {
         eprintln!(
             "tpow-bench: units ({n_units}) with random first_unit < 2^40 exceeds unit limit ({})",
@@ -371,6 +449,7 @@ fn main() {
     }
 
     let quiet_stderr = std::env::var_os("TPOW_QUIET_WORKER").is_some_and(|v| v == "1");
+    let (lb_memory_max, lb_pids_max) = (lb.worker_memory_max_bytes, lb.worker_pids_max);
     let mut ctx = Ctx {
         results_tsv: out_dir.join("results.tsv"),
         args,
@@ -381,6 +460,8 @@ fn main() {
         use_bwrap: false,
         seccomp_active: false,
         quiet_stderr,
+        cgroup: tpow::harness::cgroup::CgroupConfig::from_env(lb_memory_max, lb_pids_max),
+        started: std::time::Instant::now(),
     };
     let mut report = json!({
         "harness": "tpow-bench",
@@ -487,6 +568,13 @@ fn main() {
     }
 
     // ── Sandbox & Seccomp ───────────────────────────────────────────────────
+    if allow_fork() && ctx.lb.official {
+        fail(
+            &ctx,
+            "TPOW_ALLOW_FORK=1 is forbidden on official leaderboards (seccomp process filter required)",
+            &mut report,
+        );
+    }
     if cfg!(not(target_os = "linux")) && (ctx.lb.official || ctx.lb.sandbox == "bwrap") {
         fail(
             &ctx,
@@ -528,6 +616,45 @@ fn main() {
         eprintln!("!! seccomp process filtering is unavailable on this OS (development only, never official)");
         ctx.seccomp_active = false;
     }
+    // Optional cgroup v2 confinement (H15): probe once, fail closed if required.
+    // `enabled` is true strictly when BOTH `memory` and `pids` controllers are active.
+    match ctx.cgroup.preflight() {
+        Ok(Some(info)) => {
+            println!("  cgroup      : {}", info.summary);
+            if !info.is_confined() {
+                eprintln!(
+                    "!! cgroup {} lacks memory and/or pids controllers (has: {:?}); worker RAM/PIDs are NOT capped",
+                    ctx.cgroup.parent.as_ref().unwrap().display(),
+                    info.controllers
+                );
+            }
+            report["cgroup"] = json!({
+                "enabled": info.is_confined(),
+                "directory_created": true,
+                "has_memory": info.has_memory,
+                "has_pids": info.has_pids,
+                "controllers": info.controllers,
+                "config": ctx.cgroup,
+                "summary": info.summary,
+            });
+        }
+        Ok(None) => {
+            println!("  cgroup      : none (set TPOW_CGROUP_PARENT to cap worker host memory)");
+            report["cgroup"] = json!({
+                "enabled": false,
+                "directory_created": false,
+                "has_memory": false,
+                "has_pids": false,
+                "controllers": [],
+                "config": ctx.cgroup,
+            });
+        }
+        Err(e) => fail(&ctx, &e, &mut report),
+    }
+    println!(
+        "  deadline    : {} s for the whole run",
+        ctx.lb.run_deadline_s
+    );
     report["allow_fork"] = json!(allow_fork());
     report["seccomp"] = json!(ctx.seccomp_active);
     // Fail closed if the selected GPU's device node is unknown or absent: the
@@ -578,9 +705,35 @@ fn main() {
     println!("\n-- conformance ({n_conf} units, public KAT seed, untimed) --");
     let w = worker::spawn(&setup_for(&ctx, "conformance"))
         .unwrap_or_else(|e| fail(&ctx, &e, &mut report));
-    let out = w
-        .run(&conf_seed, 0, n_conf)
-        .unwrap_or_else(|e| fail(&ctx, &format!("conformance: {e}"), &mut report));
+    let Some(conf_timeout) = refreshed_run_timeout(&ctx) else {
+        drop(w);
+        fail(
+            &ctx,
+            &format!(
+                "run exceeded run_deadline_s = {} s before conformance RUN",
+                ctx.lb.run_deadline_s
+            ),
+            &mut report,
+        );
+    };
+    let out = match w.run(&conf_seed, 0, n_conf, conf_timeout) {
+        Ok(out) => out,
+        Err(e) => {
+            let mut msg = format!("conformance: {e}");
+            if let Some(g) = &ctx.gpu {
+                if let Err(q) = gpu::wait_quiescent(g.index, Duration::from_secs(15)) {
+                    msg.push_str(&format!("; post-failure GPU check: {q}"));
+                }
+            }
+            fail(&ctx, &msg, &mut report);
+        }
+    };
+    if let Some(g) = &ctx.gpu {
+        let q_wait = Duration::from_secs(15).min(ctx.remaining().unwrap_or(Duration::from_secs(1)));
+        if let Err(e) = gpu::wait_quiescent(g.index, q_wait) {
+            fail(&ctx, &format!("after conformance: {e}"), &mut report);
+        }
+    }
     let conf_model = Model::generate(ctx.params, conf_seed);
     let all: Vec<u64> = (0..n_conf).collect();
     let bad = audit(&conf_model, &out.digests, 0, &all);
@@ -601,6 +754,16 @@ fn main() {
     let ops_trial = n_units as f64 * ctx.params.ops_per_unit() as f64;
     for t in 0..(n_warm + n_meas) {
         let phase = if t < n_warm { "warmup" } else { "measured" };
+        if ctx.remaining().is_none() {
+            fail(
+                &ctx,
+                &format!(
+                    "run exceeded run_deadline_s = {} s before trial {t}",
+                    ctx.lb.run_deadline_s
+                ),
+                &mut report,
+            );
+        }
         let w = worker::spawn(&setup_for(&ctx, &format!("{phase}{t}")))
             .unwrap_or_else(|e| fail(&ctx, &e, &mut report));
         let mut gate = json!(null);
@@ -608,21 +771,74 @@ fn main() {
             let (waited, temp, ok) = gpu::thermal_gate(
                 g.index,
                 c,
-                Duration::from_secs(ctx.lb.thermal_gate_max_wait_s),
+                Duration::from_secs(ctx.lb.thermal_gate_max_wait_s)
+                    .min(ctx.remaining().unwrap_or_default()),
             );
             gate = json!({"gate_c": c, "waited_s": waited, "temp_c": temp, "reached": ok});
         }
+        let Some(run_timeout) = refreshed_run_timeout(&ctx) else {
+            drop(w);
+            fail(
+                &ctx,
+                &format!(
+                    "run exceeded run_deadline_s = {} s before RUN in trial {t} ({phase})",
+                    ctx.lb.run_deadline_s
+                ),
+                &mut report,
+            );
+        };
         // Private randomness is drawn only now, after the worker declared READY.
         let nonce = rng::os_random::<32>();
         let seed = derive_seed(&beacon_rand, round, &nonce, t);
         // Random unit range, so the ABI's `first_unit` path is exercised and a
         // solver cannot assume units start at 0 (S2). Well inside the u < 2^59 domain.
         let first_unit = rng::below(MAX_FIRST_UNIT);
-        let sampler = ctx.gpu.as_ref().and_then(|g| Sampler::start(g.index, 100));
-        let res = w.run(&seed, first_unit, n_units);
-        let tel = sampler.map(|s| s.stop()).unwrap_or_default();
-        let out =
-            res.unwrap_or_else(|e| fail(&ctx, &format!("trial {t} ({phase}): {e}"), &mut report));
+        let sampler = ctx
+            .gpu
+            .as_ref()
+            .and_then(|g| Sampler::start_monitored(g.index, 100, w.pid(), &g.uuid));
+        let res = w.run(&seed, first_unit, n_units, run_timeout);
+        let (tel, sampled_foreign) = sampler
+            .map(|s| s.stop_with_foreign())
+            .unwrap_or_else(|| (TelemetrySummary::default(), Vec::new()));
+        if ctx.gpu.is_some() && tel.samples == 0 {
+            eprintln!(
+                "!! warning: trial {t} ({phase}): GPU telemetry sampler recorded 0 samples (nvidia-smi failed or trial ended before first tick)"
+            );
+        }
+        let out = match res {
+            Ok(out) => out,
+            Err(e) => {
+                let mut msg = format!("trial {t} ({phase}): {e}");
+                if let Some(g) = &ctx.gpu {
+                    if let Err(q) = gpu::wait_quiescent(g.index, Duration::from_secs(15)) {
+                        msg.push_str(&format!("; post-failure GPU check: {q}"));
+                    }
+                }
+                fail(&ctx, &msg, &mut report);
+            }
+        };
+        if !sampled_foreign.is_empty() {
+            fail(
+                &ctx,
+                &format!(
+                    "trial {t} ({phase}): worker used a GPU other than the selected one during RUN: {}",
+                    sampled_foreign.join(", ")
+                ),
+                &mut report,
+            );
+        }
+        if let Some(g) = &ctx.gpu {
+            let q_wait =
+                Duration::from_secs(15).min(ctx.remaining().unwrap_or(Duration::from_secs(1)));
+            if let Err(e) = gpu::wait_quiescent(g.index, q_wait) {
+                fail(
+                    &ctx,
+                    &format!("after trial {t} ({phase}): {e}"),
+                    &mut report,
+                );
+            }
+        }
         let tops = ops_trial / out.seconds / 1e12;
         let cores = out.cpu_seconds / out.seconds;
 
@@ -644,7 +860,7 @@ fn main() {
         );
         trials_json.push(json!({
             "trial": t, "phase": phase, "seconds": out.seconds, "tops": tops,
-            "cpu_seconds": out.cpu_seconds, "cpu_cores": cores, "init_seconds": out.init_seconds,
+            "cpu_seconds": out.cpu_seconds, "cpu_cores": cores, "init_seconds": out.init_seconds, "cgroup_confined": out.cgroup_confined,
             "nonce": to_hex(&nonce), "seed": to_hex(&seed), "first_unit": first_unit, "telemetry": tel, "thermal_gate": gate,
             "audit": {
                 "units": idx.len(),
@@ -811,5 +1027,49 @@ mod tests {
         assert_ne!(s0, derive_seed(&b, 100, &n, 1));
         assert_ne!(s0, derive_seed(&[0x12u8; 32], 100, &n, 0));
         assert_ne!(s0, derive_seed(&b, 100, &[0x23u8; 32], 0));
+    }
+
+    #[test]
+    fn load_beacon_caps_size_and_strips_extra_fields() {
+        let d = std::env::temp_dir().join(format!("tpow-beacon-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+
+        // Extra arbitrary fields must be stripped; valid signature preserved.
+        let good = d.join("good.json");
+        std::fs::write(
+            &good,
+            format!(
+                r#"{{"round": 42, "randomness": "{}", "signature": "aabbcc", "evil": "should-be-dropped"}}"#,
+                "01".repeat(32)
+            ),
+        )
+        .unwrap();
+        let (round, rnd, sanitized, valid) = load_beacon(&Some(good.display().to_string()));
+        assert!(valid);
+        assert_eq!(round, 42);
+        assert_eq!(rnd, [0x01u8; 32]);
+        assert_eq!(sanitized["round"], 42);
+        assert_eq!(sanitized["signature"], "aabbcc");
+        assert!(sanitized.get("evil").is_none());
+
+        // Oversized beacon (> 64 KiB) must be rejected cleanly.
+        let huge = d.join("huge.json");
+        let pad = "a".repeat((MAX_BEACON_BYTES as usize) + 1024);
+        std::fs::write(
+            &huge,
+            format!(
+                r#"{{"round": 99, "randomness": "{}", "pad": "{pad}"}}"#,
+                "02".repeat(32)
+            ),
+        )
+        .unwrap();
+        let (round, rnd, sanitized, valid) = load_beacon(&Some(huge.display().to_string()));
+        assert!(!valid);
+        assert_eq!(round, 0);
+        assert_eq!(rnd, [0u8; 32]);
+        assert!(sanitized.is_null());
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

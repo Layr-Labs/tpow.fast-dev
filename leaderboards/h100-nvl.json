@@ -25,5 +25,8 @@
   "thermal_gate_max_wait_s": 180,
   "sandbox": "bwrap",
   "sandbox_user_namespace": true,
-  "official": true
+  "official": true,
+  "run_deadline_s": 1800,
+  "worker_memory_max_bytes": 34359738368,
+  "worker_pids_max": 1024
 }

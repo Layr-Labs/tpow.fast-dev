@@ -22,7 +22,7 @@ Report any flaw in the measurement or execution infrastructure privately, includ
 
 Use GitHub Private Vulnerability Reporting on this repository: open the **Security** tab, go to **Advisories** and select **Report a vulnerability**.
 
-Do not open a public issue, do not post exploit code on public branches and do not test exploits against the organiser's live self-hosted GPU runners.
+Do not open a public issue, do not post exploit code on public branches and do not test exploits against the organiser's live self-hosted GPU runners. Ranked runners run on third-party infrastructure; probing them, or the networks they sit in, is out of bounds and may be unlawful. The operator-side guardrails are documented in [`docs/RUNNER-HARDENING.md`](docs/RUNNER-HARDENING.md).
 
 ## Local reproduction rules
 

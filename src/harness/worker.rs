@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 /// its own or unexpected trailing stdout bytes. Outside the clock.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 
+/// Maximum time `ReadyWorker::kill()` waits for the worker process and pipe
+/// reader threads to exit after `SIGKILL`, so a GPU-wedged `D`-state process
+/// cannot hang the harness past `run_deadline_s`.
+const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Hard cap on buffered bytes for a single stderr line so an adversarial worker
 /// writing gigabytes without a newline cannot OOM the trusted harness.
 const MAX_STDERR_LINE_BYTES: usize = 1024;
@@ -31,7 +36,6 @@ pub struct WorkerSetup<'a> {
     pub use_bwrap: bool,
     pub user_namespace: bool,
     pub init_timeout: Duration,
-    pub run_timeout: Duration,
     pub stderr_prefix: String,
     /// Install the no-new-processes seccomp filter (seccomp.rs). Always on for
     /// scored runs; `TPOW_ALLOW_FORK=1` turns it off for debugging (never official).
@@ -39,6 +43,8 @@ pub struct WorkerSetup<'a> {
     /// Drop worker stderr instead of forwarding it (ranked CI: worker output
     /// must not reach public logs, docs/SECURITY-REVIEW.md H3).
     pub quiet_stderr: bool,
+    /// Optional cgroup v2 confinement (memory, pids, kill, CPU accounting; H15).
+    pub cgroup: Option<&'a super::cgroup::CgroupConfig>,
 }
 
 /// Printable form of one worker stderr line: control characters (ANSI escapes,
@@ -116,8 +122,11 @@ fn drain_stderr_stream<R: Read, F: FnMut(&str)>(mut reader: R, quiet: bool, mut 
 pub struct TrialOutput {
     pub digests: Vec<u8>,
     pub seconds: f64,
+    /// max(/proc process-tree accounting, cgroup cpu.stat) over the timed window.
     pub cpu_seconds: f64,
     pub init_seconds: f64,
+    /// Whether the worker ran inside a per-worker cgroup.
+    pub cgroup_confined: bool,
 }
 
 enum Ev {
@@ -147,6 +156,59 @@ impl Drop for ScratchGuard {
     }
 }
 
+/// Signals completion on drop so `kill()` can bound reader-thread joins even
+/// if a thread exits early or panics.
+struct DoneSignal(mpsc::Sender<()>);
+
+impl Drop for DoneSignal {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Mark every inherited file descriptor `>= 3` as `FD_CLOEXEC`, then clear
+/// `FD_CLOEXEC` *only* on `keep_fd` (used for `bwrap --seccomp FD`).
+///
+/// Using `CLOSE_RANGE_CLOEXEC` / `F_SETFD(FD_CLOEXEC)` rather than `close()`
+/// keeps Rust's internal `Command::spawn` exec-error pipe intact while
+/// ensuring no parent FD (such as `benchmark.sh`'s writable host `flock` FD 9)
+/// survives `exec` into `bwrap` or the untrusted worker.
+///
+/// # Safety
+/// Async-signal-safe; call only between `fork` and `exec`.
+unsafe fn close_inherited_fds_on_exec(keep_fd: Option<i32>) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let used_close_range = {
+        let rc = libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        );
+        rc == 0
+    };
+    #[cfg(not(target_os = "linux"))]
+    let used_close_range = false;
+
+    if !used_close_range {
+        let raw_max = libc::sysconf(libc::_SC_OPEN_MAX);
+        let max_fd = if raw_max > 0 {
+            (raw_max as i64).clamp(1024, 65_536) as i32
+        } else {
+            4096
+        };
+        for fd in 3..max_fd {
+            let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+    if let Some(fd) = keep_fd {
+        if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// A live, READY worker waiting for its RUN command.
 pub struct ReadyWorker {
     gpu_uuid: Option<String>,
@@ -157,10 +219,12 @@ pub struct ReadyWorker {
     events: mpsc::Receiver<Ev>,
     expected_tx: mpsc::Sender<usize>,
     stdout_thread: Option<JoinHandle<()>>,
+    stdout_done: Option<mpsc::Receiver<()>>,
     stderr_thread: Option<JoinHandle<()>>,
+    stderr_done: Option<mpsc::Receiver<()>>,
     init_seconds: f64,
-    run_timeout: Duration,
     killed: bool,
+    cgroup: Option<super::cgroup::WorkerCgroup>,
 }
 
 fn make_scratch() -> Result<ScratchGuard, String> {
@@ -172,11 +236,15 @@ fn make_scratch() -> Result<ScratchGuard, String> {
         crate::hexutil::to_hex(&super::rng::os_random::<8>())
     );
     let dir = base.join(name);
-    std::fs::create_dir(&dir).map_err(|e| format!("create scratch {}: {e}", dir.display()))?;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    // Create atomically with mode 0700 (no umask exposure window): owned by the
+    // harness user, which maps to uid 65534 inside bwrap's single-uid userns.
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("create scratch {}: {e}", dir.display()))?;
     let guard = ScratchGuard(Some(dir));
-    use std::os::unix::fs::PermissionsExt;
-    // Mode 0700: owned by the harness user, which maps to uid 65534 inside
-    // bwrap's single-uid user namespace and stays private from other local users.
+    // Re-apply 0o700 in case a restrictive process umask cleared owner bits.
     std::fs::set_permissions(guard.path(), std::fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod scratch {}: {e}", guard.path().display()))?;
     Ok(guard)
@@ -224,6 +292,14 @@ pub fn spawn(setup: &WorkerSetup) -> Result<ReadyWorker, String> {
     #[cfg(not(target_os = "linux"))]
     let seccomp_fd = None;
 
+    // Per-worker cgroup (optional, H15). Created before spawn so the child can
+    // join it in pre_exec, before bwrap or the solver ever run.
+    let cgroup = match setup.cgroup {
+        Some(cfg) if cfg.parent.is_some() => Some(super::cgroup::WorkerCgroup::create(cfg)?),
+        _ => None,
+    };
+    let cgroup_fd = cgroup.as_ref().map(|c| c.procs_fd());
+
     let spec = SandboxSpec {
         solver: &staged,
         scratch: scratch.path(),
@@ -249,6 +325,17 @@ pub fn spawn(setup: &WorkerSetup) -> Result<ReadyWorker, String> {
         cmd.pre_exec(move || {
             // Own process group so the whole tree can be killed at once, and die with us.
             libc::setpgid(0, 0);
+            // Join the per-worker cgroup before closing/marking FDs or execing bwrap.
+            if let Some(fd) = cgroup_fd {
+                super::cgroup::join_in_child(fd)?;
+            }
+            // Mark every inherited FD >= 3 as FD_CLOEXEC (closing host lock FDs
+            // such as benchmark.sh's FD 9 on exec), keeping only seccomp_fd open
+            // for `bwrap --seccomp FD`. Run before lowering RLIMIT_NOFILE so any
+            // high inherited FD is caught by the fallback loop.
+            close_inherited_fds_on_exec(seccomp_fd)?;
+            // Host-resource limits (H15/H16 + Pass 4 per-UID limits).
+            super::cgroup::apply_rlimits_in_child()?;
             #[cfg(target_os = "linux")]
             {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -273,7 +360,9 @@ pub fn spawn(setup: &WorkerSetup) -> Result<ReadyWorker, String> {
     // and drop it in quiet mode without allocating unbounded memory.
     let prefix = setup.stderr_prefix.clone();
     let quiet = setup.quiet_stderr;
+    let (stderr_done_tx, stderr_done_rx) = mpsc::channel::<()>();
     let stderr_thread = std::thread::spawn(move || {
+        let _done = DoneSignal(stderr_done_tx);
         let n = drain_stderr_stream(stderr, quiet, |line| {
             eprintln!("{prefix} {line}");
         });
@@ -284,7 +373,9 @@ pub fn spawn(setup: &WorkerSetup) -> Result<ReadyWorker, String> {
 
     let (tx, rx) = mpsc::channel::<Ev>();
     let (exp_tx, exp_rx) = mpsc::channel::<usize>();
+    let (stdout_done_tx, stdout_done_rx) = mpsc::channel::<()>();
     let stdout_thread = std::thread::spawn(move || {
+        let _done = DoneSignal(stdout_done_tx);
         // 1. READY line (bounded).
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
@@ -307,8 +398,15 @@ pub fn spawn(setup: &WorkerSetup) -> Result<ReadyWorker, String> {
         }
         let stripped = line.strip_suffix(b"\r").unwrap_or(&line);
         if stripped != READY_LINE.as_bytes() {
-            let got = String::from_utf8_lossy(stripped);
-            let _ = tx.send(Ev::Fail(format!("expected {READY_LINE:?}, got {got:?}")));
+            let msg = if quiet {
+                format!(
+                    "expected {READY_LINE:?}, got unexpected worker output (suppressed: TPOW_QUIET_WORKER is set)"
+                )
+            } else {
+                let got = sanitize_line(&String::from_utf8_lossy(stripped));
+                format!("expected {READY_LINE:?}, got {got:?}")
+            };
+            let _ = tx.send(Ev::Fail(msg));
             return;
         }
         let _ = tx.send(Ev::Ready(Instant::now()));
@@ -363,10 +461,12 @@ pub fn spawn(setup: &WorkerSetup) -> Result<ReadyWorker, String> {
         events: rx,
         expected_tx: exp_tx,
         stdout_thread: Some(stdout_thread),
+        stdout_done: Some(stdout_done_rx),
         stderr_thread: Some(stderr_thread),
+        stderr_done: Some(stderr_done_rx),
         init_seconds: 0.0,
-        run_timeout: setup.run_timeout,
         killed: false,
+        cgroup,
     };
 
     let write_res = w
@@ -406,11 +506,14 @@ impl ReadyWorker {
     }
 
     /// Send RUN and time until the last digest byte has been received.
+    /// `run_timeout` is freshly clamped against `run_deadline_s` by the caller
+    /// after `spawn()` and `thermal_gate()` complete.
     pub fn run(
         mut self,
         seed: &[u8; 32],
         first_unit: u64,
         n_units: u64,
+        run_timeout: Duration,
     ) -> Result<TrialOutput, String> {
         let n_bytes = n_units
             .checked_mul(DIGEST_BYTES as u64)
@@ -421,6 +524,7 @@ impl ReadyWorker {
             .map_err(|_| "reader thread gone".to_string())?;
         let line = run_line(seed, first_unit, n_units);
         let cpu0 = tree_cpu_seconds(self.pid());
+        let cg_cpu0 = self.cgroup.as_ref().map(|c| c.cpu_seconds());
         let t0 = Instant::now();
         let wr = self
             .stdin
@@ -432,11 +536,13 @@ impl ReadyWorker {
             self.kill();
             return Err(format!("write RUN: {e}"));
         }
-        let res = self.events.recv_timeout(self.run_timeout);
+        let res = self.events.recv_timeout(run_timeout);
         // Sample CPU time and GPU contexts IMMEDIATELY after the final byte lands,
         // before sleeping EXIT_GRACE, so a worker has no window to destroy a foreign
         // CUDA context or hide CPU time.
         let cpu1 = tree_cpu_seconds(self.pid());
+        let cg_cpu1 = self.cgroup.as_ref().map(|c| c.cpu_seconds());
+        let oom_kills = self.cgroup.as_ref().map(|c| c.oom_kills()).unwrap_or(0);
         let foreign = match (&res, &self.gpu_uuid) {
             (Ok(Ev::Done(..)), Some(uuid)) => match tree_pids(self.pid()) {
                 Ok(pids) => super::gpu::foreign_contexts(&pids, uuid),
@@ -474,22 +580,36 @@ impl ReadyWorker {
                 if !seconds.is_finite() || seconds <= 0.0 {
                     Err(format!("invalid trial duration: {seconds}"))
                 } else {
-                    match (cpu0, cpu1) {
-                        (Ok(c0), Ok(c1)) => Ok(TrialOutput {
+                    // With a cgroup, the kernel's own accounting is authoritative too:
+                    // take the larger of the two so neither view can under-report.
+                    let cg_delta = match (cg_cpu0, cg_cpu1) {
+                        (Some(Ok(a)), Some(Ok(b))) => Ok(Some((b - a).max(0.0))),
+                        (None, None) => Ok(None),
+                        (Some(Err(e)), _) | (_, Some(Err(e))) => Err(e),
+                        _ => Err("cgroup CPU accounting unavailable".to_string()),
+                    };
+                    let cgroup_confined = self.cgroup.as_ref().is_some_and(|c| c.is_confined());
+                    match (cpu0, cpu1, cg_delta) {
+                        (Ok(c0), Ok(c1), Ok(cg)) => Ok(TrialOutput {
                             digests: buf,
                             seconds,
-                            cpu_seconds: (c1 - c0).max(0.0),
+                            cpu_seconds: (c1 - c0).max(0.0).max(cg.unwrap_or(0.0)),
                             init_seconds,
+                            cgroup_confined,
                         }),
-                        (Err(e), _) | (_, Err(e)) => {
+                        (_, _, Err(e)) => Err(format!("could not account worker CPU time: {e}")),
+                        (Err(e), _, _) | (_, Err(e), _) => {
                             Err(format!("could not account worker CPU time: {e}"))
                         }
                     }
                 }
             }
+            Ok(Ev::Fail(e)) if oom_kills > 0 => Err(format!(
+                "worker was OOM-killed by its cgroup memory limit during RUN ({e})"
+            )),
             Ok(Ev::Fail(e)) => Err(format!("worker failed during RUN: {e}")),
             Ok(Ev::Ready(_) | Ev::ExtraBytes) => Err("protocol error".into()),
-            Err(_) => Err(format!("trial exceeded timeout {:?}", self.run_timeout)),
+            Err(_) => Err(format!("trial exceeded timeout {run_timeout:?}")),
         };
         self.kill();
         out
@@ -514,25 +634,86 @@ impl ReadyWorker {
         }
     }
 
-    /// Kill the whole process group, reap, join helper threads, and wipe the
-    /// scratch directory. Strictly idempotent so a reused PGID is never signalled.
+    /// Kill the whole process tree/cgroup, wait with a bounded timeout, join
+    /// helper threads with a bounded timeout, and wipe the scratch directory.
+    /// Strictly idempotent so a reused PGID is never signalled.
     pub fn kill(&mut self) {
         if self.killed {
             return;
         }
         self.killed = true;
         drop(self.stdin.take());
+        // Snapshot the full process tree BEFORE killing outer bwrap: `--new-session`
+        // moves inner bwrap-init and the solver into a new PGID, so `killpg` alone
+        // only hits outer bwrap (relying on `--die-with-parent` or `cgroup.kill`).
+        let my_pid = std::process::id() as i32;
+        let descendants = tree_pids(self.pid()).unwrap_or_default();
+        if let Some(cg) = &self.cgroup {
+            cg.kill_all();
+        }
+        for pid in descendants {
+            if pid > 0 && pid != my_pid {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
         unsafe {
             libc::killpg(self.pgid, libc::SIGKILL);
         }
         let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(h) = self.stdout_thread.take() {
-            let _ = h.join();
+
+        let deadline = Instant::now() + KILL_WAIT_TIMEOUT;
+        let mut reaped = false;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    reaped = true;
+                    break;
+                }
+                Ok(None) => {}
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Some(cg) = &self.cgroup {
+                cg.kill_all();
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        if let Some(h) = self.stderr_thread.take() {
-            let _ = h.join();
+        if !reaped {
+            eprintln!(
+                "warning: worker pid {} did not exit within {KILL_WAIT_TIMEOUT:?} after SIGKILL (wedged GPU / D-state?)",
+                self.pgid
+            );
         }
+
+        let join_bounded = |h: Option<JoinHandle<()>>,
+                            done: Option<mpsc::Receiver<()>>,
+                            label: &str| {
+            if let Some(handle) = h {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                let finished = match done {
+                    Some(rx) => match rx.recv_timeout(wait) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => true,
+                        Err(mpsc::RecvTimeoutError::Timeout) => false,
+                    },
+                    None => false,
+                };
+                if finished {
+                    let _ = handle.join();
+                } else {
+                    eprintln!(
+                        "warning: worker {label} reader did not close within {KILL_WAIT_TIMEOUT:?} (detaching)"
+                    );
+                }
+            }
+        };
+        join_bounded(self.stdout_thread.take(), self.stdout_done.take(), "stdout");
+        join_bounded(self.stderr_thread.take(), self.stderr_done.take(), "stderr");
+
+        // Dropping the cgroup kills any straggler and removes the directory.
+        drop(self.cgroup.take());
         let _ = std::fs::remove_dir_all(&self.scratch);
     }
 }
