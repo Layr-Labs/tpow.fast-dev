@@ -19,6 +19,6 @@ jobs:
     # The self-hosted runner group must allow ONLY benchmark-gpu.yml@refs/heads/main
     # (docs/RUNNER-HARDENING.md §2). Repository copies under another org/repo
     # must rewrite this owner/repo; tools/check-repo.py fails CI until they do.
-    uses: Lucid-Computing/autoresearch-challenge-tpow/.github/workflows/benchmark-gpu.yml@main
+    uses: Layr-Labs/tpow.fast-dev/.github/workflows/benchmark-gpu.yml@main
     with:
       track: h100-sxm
