@@ -1,0 +1,339 @@
+# Reusable ranked benchmark for one GPU track. Called by benchmark-<track>.yml,
+# which Yukon dispatches for each submission (refs/heads/submissions/*).
+#
+# Trust model:
+#   * The harness, scripts and leaderboard config come from a TRUSTED checkout of
+#     the default branch. The submission contributes only solvers/<track>/.
+#   * The submission tree is audited (regular files/dirs only, safe path charset,
+#     no symlinks/submodules, entry + byte caps), staged into the trusted tree,
+#     and the untrusted checkout is deleted before Setup or Benchmark runs.
+#   * The solver is compiled inside bubblewrap with fixed flags (H2/H8) and runs
+#     under bubblewrap + seccomp with no network, allow-listed read-only paths,
+#     and only the selected GPU's device nodes (H1/H3/H5).
+#   * Timing is external, the seed and random first_unit < 2^40 are revealed
+#     only after READY, and outputs are audited on the CPU against the reference.
+name: Benchmark GPU track (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      track:
+        required: true
+        type: string
+      runs_on:
+        description: JSON array of runner labels for the dedicated GPU host
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Benchmark ${{ inputs.track }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 30
+    outputs:
+      score: ${{ steps.score.outputs.value }}
+    env:
+      TRACK: ${{ inputs.track }}
+    steps:
+      - name: Checkout trusted harness (default branch)
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          # Cleaned in the next step instead, keeping the build caches.
+          clean: false
+
+      # Wipe every untracked and ignored file except the trusted harness build
+      # (target/) and pinned CUTLASS, so each submission skips a cold cargo build
+      # and a 174 MB clone. Neither is writable by solver code (its compile and run
+      # sandboxes only get private scratch dirs); cargo rebuilds on any harness,
+      # lockfile or toolchain change, and fetch-cutlass.sh re-verifies the pinned
+      # commit and a clean tree on every run.
+      - name: Clean trusted tree (keep harness build and CUTLASS)
+        working-directory: trusted
+        shell: bash
+        run: git clean -ffdx -e /target -e /third_party/cutlass
+
+      - name: Checkout submission (untrusted)
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: untrusted
+          fetch-depth: 2
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          clean: true
+
+      # Yukon enforces editablePaths when it builds the commit; check again here.
+      - name: Verify submission surface
+        if: startsWith(github.ref, 'refs/heads/submissions/')
+        working-directory: untrusted
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          if [[ ! "$TRACK" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+            echo "invalid track name: $TRACK" >&2; exit 1
+          fi
+          read -r -a parents <<< "$(git rev-list --parents -n 1 HEAD)"
+          (( ${#parents[@]} == 2 )) || { echo "submission must be a single-parent commit" >&2; exit 1; }
+          while IFS= read -r -d '' p; do
+            case "$p" in
+              "solvers/$TRACK"/*) ;;
+              *) echo "submission changed a non-editable path: $p" >&2; exit 1 ;;
+            esac
+            if [[ ! "$p" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "submission path contains disallowed characters" >&2; exit 1
+            fi
+          done < <(git diff --no-renames --name-only -z HEAD^ HEAD)
+          while IFS= read -r -d '' rec; do
+            mode="${rec%% *}"
+            case "$mode" in
+              100644|100755) ;;
+              *) echo "submission contains disallowed git mode $mode (symlinks/submodules forbidden)" >&2; exit 1 ;;
+            esac
+          done < <(git ls-tree -r -z HEAD -- "solvers/$TRACK")
+
+      - name: Stage solver into trusted tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          if [[ ! "$TRACK" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+            echo "invalid track name: $TRACK" >&2; exit 1
+          fi
+          lb="trusted/leaderboards/$TRACK.json"
+          [[ -f "$lb" ]] || { echo "missing trusted leaderboard $lb" >&2; exit 1; }
+          jq -e --arg t "$TRACK" '.name == $t and .official == true and .sandbox == "bwrap"' "$lb" >/dev/null \
+            || { echo "track $TRACK is not an official bwrap leaderboard" >&2; exit 1; }
+          max_bytes="$(jq -er --arg t "$TRACK" '.tracks[] | select(.name == $t) | .maxSubmissionBytes' trusted/benchmark.json)"
+          [[ "$max_bytes" =~ ^[1-9][0-9]*$ ]] || { echo "invalid maxSubmissionBytes for $TRACK" >&2; exit 1; }
+
+          if [[ -L untrusted/solvers || ! -d untrusted/solvers ]]; then
+            echo "untrusted/solvers missing or is a symlink" >&2; exit 1
+          fi
+          src="untrusted/solvers/$TRACK"
+          if [[ -L "$src" || ! -d "$src" ]]; then
+            echo "missing $src or it is a symlink" >&2; exit 1
+          fi
+          while IFS= read -r -d '' rec; do
+            mode="${rec%% *}"
+            case "$mode" in
+              100644|100755) ;;
+              *) echo "solver tree contains disallowed git mode $mode" >&2; exit 1 ;;
+            esac
+          done < <(git -C untrusted ls-tree -r -z HEAD -- "solvers/$TRACK")
+
+          file_count=0
+          top_sources=0
+          while IFS= read -r -d '' entry; do
+            file_count=$((file_count + 1))
+            (( file_count <= 512 )) || { echo "solver tree has too many entries (> 512)" >&2; exit 1; }
+            if [[ -L "$entry" || ( ! -f "$entry" && ! -d "$entry" ) ]]; then
+              echo "solver tree may only contain regular files and directories" >&2; exit 1
+            fi
+            rel="${entry#"$src"/}"
+            if [[ ! "$rel" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "solver tree contains disallowed filename characters" >&2; exit 1
+            fi
+            IFS=/ read -r -a segs <<< "$rel"
+            for seg in "${segs[@]}"; do
+              if [[ -z "$seg" || "$seg" == "." || "$seg" == ".." || "$seg" == -* ]]; then
+                echo "solver tree contains disallowed path segment '$seg'" >&2; exit 1
+              fi
+            done
+            if [[ -f "$entry" && "$rel" != */* ]]; then
+              case "$rel" in
+                *.cu|*.cpp) top_sources=$((top_sources + 1)) ;;
+              esac
+            fi
+          done < <(find "$src" -mindepth 1 -print0)
+          (( top_sources > 0 )) || { echo "solver tree has no top-level .cu/.cpp sources" >&2; exit 1; }
+
+          bytes="$(du -sb "$src" | cut -f1)"
+          (( bytes <= max_bytes )) || { echo "solver tree too large: $bytes > $max_bytes bytes" >&2; exit 1; }
+
+          harness_sha="$(git -C trusted rev-parse HEAD)"
+          submission_sha="$(git -C untrusted rev-parse HEAD)"
+          {
+            echo "HARNESS_SHA=$harness_sha"
+            echo "SUBMISSION_SHA=$submission_sha"
+          } >> "$GITHUB_ENV"
+
+          rm -rf -- "trusted/solvers/$TRACK"
+          cp -RP -- "$src" "trusted/solvers/$TRACK"
+          mkdir -p "trusted/results/$TRACK"
+          (
+            cd "trusted/solvers/$TRACK"
+            find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+          ) > "trusted/results/$TRACK/solver-manifest.sha256"
+
+          # Remove untrusted repository immediately once only solvers/$TRACK is staged.
+          rm -rf -- untrusted
+
+      - name: Runner preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "trusted/results/$TRACK"
+          {
+            echo "date: $(date -u +%FT%TZ)"
+            echo "host: $(hostname)"
+            echo "kernel: $(uname -r)"
+            echo "cpu: $(awk -F: '/^model name/ {print $2; exit}' /proc/cpuinfo) x $(nproc)"
+            echo "bwrap: $(bwrap --version 2>&1 || echo missing)"
+            echo "userns_apparmor: $(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo n/a)"
+            echo "harness_sha: ${HARNESS_SHA:-unknown}"
+            echo "submission_sha: ${SUBMISSION_SHA:-unknown}"
+            nvidia-smi --query-gpu=index,name,uuid,driver_version,vbios_version,power.limit,power.default_limit,clocks.max.sm,persistence_mode,ecc.mode.current,mig.mode.current --format=csv
+            nvidia-smi --query-compute-apps=pid,process_name --format=csv
+          } | tee "trusted/results/$TRACK/runner.txt"
+
+      - name: Setup
+        working-directory: trusted
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./setup.sh --track "$TRACK"
+          nvcc_bin="${NVCC:-$(command -v nvcc || true)}"
+          if [[ -z "$nvcc_bin" && -x /usr/local/cuda/bin/nvcc ]]; then
+            nvcc_bin=/usr/local/cuda/bin/nvcc
+          fi
+          nvcc_line="unknown"
+          if [[ -n "$nvcc_bin" && -x "$nvcc_bin" ]]; then
+            nvcc_line="$("$nvcc_bin" --version 2>/dev/null | tail -1 || echo unknown)"
+          fi
+          {
+            echo "nvcc: $nvcc_line"
+            echo "cutlass: $(git -C third_party/cutlass rev-parse HEAD 2>/dev/null || echo unknown)"
+          } >> "results/$TRACK/runner.txt"
+
+      # Never interpolate ${{ }} expressions into run: scripts: a branch name may
+      # contain shell syntax (docs/SECURITY-REVIEW.md H4). Pass them via env.
+      # Worker stderr is dropped (it could carry host data into public logs, H3)
+      # and the untrusted solver is compiled inside bubblewrap (H2/H8).
+      - name: Benchmark
+        working-directory: trusted
+        shell: bash
+        env:
+          NOTE: ${{ github.ref_name }}@${{ github.sha }}
+          TPOW_QUIET_WORKER: "1"
+          TPOW_BUILD_SANDBOX: required
+        run: |
+          set -euo pipefail
+          unset TPOW_UNSAFE_NO_SANDBOX TPOW_ALLOW_FORK TPOW_SOLVER_SRC
+          ./benchmark.sh --track "$TRACK" --note "$NOTE"
+
+      - name: Report score
+        id: score
+        working-directory: trusted
+        shell: bash
+        run: |
+          set -euo pipefail
+          f="results/$TRACK/score.json"
+          jq -e --arg t "$TRACK" '
+            (.score | type == "number" and . > 0)
+            and (.metrics.official == true)
+            and (.metrics.sandbox == "bwrap")
+            and (.metrics.audit_failures == 0)
+            and (.metrics.leaderboard == $t)
+          ' "$f" >/dev/null || { echo "score.json failed officiality/integrity verification" >&2; exit 1; }
+          score="$(jq -er '.score' "$f")"
+          echo "value=$score" >> "$GITHUB_OUTPUT"
+          {
+            echo "## TPoW $TRACK"
+            echo
+            echo "- Harness commit: \`${HARNESS_SHA:-unknown}\`"
+            echo "- Submission commit: \`${SUBMISSION_SHA:-unknown}\`"
+            echo
+            echo "| Metric | Value |"
+            echo "| --- | ---: |"
+            echo "| Score (verified effective INT8 TOPS, median) | \`$score\` |"
+            jq -r '.metrics | to_entries[] | select(.value|type=="number") | "| \(.key) | `\(.value)` |"' "$f"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "score: $score"
+
+      - name: Write provenance
+        if: always()
+        shell: bash
+        env:
+          SUBMISSION_REF: ${{ github.ref }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUNNER_NAME: ${{ runner.name }}
+        run: |
+          set -euo pipefail
+          [[ -d trusted && "$TRACK" =~ ^[a-z0-9][a-z0-9-]*$ ]] || exit 0
+          out="trusted/results/$TRACK"
+          mkdir -p "$out"
+          sha_or_null() {
+            if [[ -f "$1" ]]; then sha256sum "$1" | awk '{print $1}'; else echo ""; fi
+          }
+          solver_tree_sha="$(sha_or_null "$out/solver-manifest.sha256")"
+          score_sha="$(sha_or_null "$out/score.json")"
+          run_sha="$(sha_or_null "$out/run.json")"
+          solver_bin_sha="$(jq -r '.solver_sha256 // empty' "$out/run.json" 2>/dev/null || true)"
+          cutlass_sha="$(git -C trusted/third_party/cutlass rev-parse HEAD 2>/dev/null || true)"
+          jq -n \
+            --arg track "$TRACK" \
+            --arg harness_sha "${HARNESS_SHA:-}" \
+            --arg submission_sha "${SUBMISSION_SHA:-}" \
+            --arg submission_ref "$SUBMISSION_REF" \
+            --arg workflow_run_id "$WORKFLOW_RUN_ID" \
+            --arg workflow_run_attempt "$WORKFLOW_RUN_ATTEMPT" \
+            --arg runner_name "$RUNNER_NAME" \
+            --arg solver_tree_sha256 "$solver_tree_sha" \
+            --arg solver_binary_sha256 "$solver_bin_sha" \
+            --arg score_json_sha256 "$score_sha" \
+            --arg run_json_sha256 "$run_sha" \
+            --arg cutlass_commit "$cutlass_sha" \
+            --arg timestamp_utc "$(date -u +%FT%TZ)" \
+            '{
+              track: $track,
+              harness_sha: $harness_sha,
+              submission_sha: $submission_sha,
+              submission_ref: $submission_ref,
+              workflow_run_id: $workflow_run_id,
+              workflow_run_attempt: $workflow_run_attempt,
+              runner_name: $runner_name,
+              solver_tree_sha256: $solver_tree_sha256,
+              solver_binary_sha256: $solver_binary_sha256,
+              score_json_sha256: $score_json_sha256,
+              run_json_sha256: $run_json_sha256,
+              cutlass_commit: $cutlass_commit,
+              timestamp_utc: $timestamp_utc
+            }' > "$out/provenance.json"
+
+      - name: Upload score
+        if: success()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: benchmark-score
+          path: trusted/results/${{ inputs.track }}/score.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload run transcript
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: benchmark-run
+          path: |
+            trusted/results/${{ inputs.track }}/run.json
+            trusted/results/${{ inputs.track }}/runner.txt
+            trusted/results/${{ inputs.track }}/provenance.json
+            trusted/results/${{ inputs.track }}/solver-manifest.sha256
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Cleanup workspace
+        if: always()
+        shell: bash
+        run: rm -rf -- untrusted trusted/build

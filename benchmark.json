@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 2,
+  "name": "tpow-gpu-pow",
+  "tracks": [
+    {
+      "name": "h100-sxm",
+      "description": "TPoW-v1 GPU proof of work on one NVIDIA H100 SXM5 80GB (stock 700 W). Compute 2^22 unit digests of a seeded pseudorandom int8 MLP (d=4096, 4 hidden layers; dense INT8 GEMM with exact int32 accumulation; bit-exact, no tolerance) as fast as possible. Fresh sandboxed single-process worker per trial (threads allowed, no fork); private seed and random first_unit < 2^40 are revealed only after READY; timing is external; 1,024 random interior units plus endpoints are audited on the CPU per trial. GPU-only: at most 2 CPU cores on average. Edit solvers/h100-sxm. Score: median verified effective INT8 TOPS over 5 measured trials after 2 warm-up trials (higher is better).",
+      "category": "cuda",
+      "direction": "+",
+      "editablePaths": [
+        "solvers/h100-sxm"
+      ],
+      "setupCommand": [
+        "bash",
+        "-lc",
+        "./setup.sh --track h100-sxm"
+      ],
+      "benchmarkCommand": [
+        "bash",
+        "-lc",
+        "./benchmark.sh --track h100-sxm"
+      ],
+      "scorePath": "results/h100-sxm/score.json",
+      "maxSubmissionBytes": 8388608,
+      "runner": {
+        "provider": "github-actions",
+        "workflow": "benchmark-h100-sxm.yml",
+        "maxConcurrentWorkflows": 1,
+        "scoreArtifactName": "benchmark-score"
+      },
+      "minScoreImprovementBips": 100
+    }
+  ]
+}

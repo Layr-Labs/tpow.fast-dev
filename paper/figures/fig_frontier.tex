@@ -1,0 +1,118 @@
+\begin{tikzpicture}
+% Panel (a): Covert BF16 FLOP/yr vs Annual Economic Deadweight Loss (10,000 H100s, 365-day year)
+\begin{axis}[
+    name=plotA,
+    width=0.50\textwidth,
+    height=6.7cm,
+    xmode=log,
+    ymode=log,
+    xmin=0.75, xmax=520,
+    ymin=5e23, ymax=3.2e26,
+    xlabel={Annual economic cost (\$M/yr, 10k H100s)},
+    ylabel={Covert BF16 leakage (FLOP/yr, 40\% MFU)},
+    title={\footnotesize\bfseries (a) Covert-compute vs.\ economic frontier (10k H100s)},
+    title style={yshift=-2pt},
+    label style={font=\footnotesize},
+    tick label style={font=\scriptsize},
+    grid=both,
+    grid style={line width=0.2pt, draw=gray!20},
+    major grid style={line width=0.4pt, draw=gray!35},
+    xtick={1, 3, 10, 30, 100, 300},
+    xticklabels={\$1M, \$3M, \$10M, \$30M, \$100M, \$300M},
+    ytick={1e24, 1e25, 1e26},
+    yticklabels={$10^{24}$, $10^{25}$, $10^{26}$},
+    clip=true
+]
+
+% Policy threshold lines
+\draw[tpowRed, dashed, thick] (axis cs:0.75, 1e26) -- (axis cs:520, 1e26);
+\node[anchor=south east, font=\tiny\bfseries, text=tpowRed] at (axis cs:480, 1.08e26) {EO 14110 ($10^{26}$ FLOP)};
+
+\draw[tpowAmber!90!black, densely dotted, thick] (axis cs:0.75, 1e25) -- (axis cs:520, 1e25);
+\node[anchor=south east, font=\tiny\bfseries, text=tpowAmber!90!black] at (axis cs:480, 1.08e25) {EU AI Act ($10^{25}$ FLOP)};
+
+% Points with exact 365-day coordinates and cleanly separated labels
+% Unmonitored ($0M/yr clamped to left edge x=0.95 of log axis)
+\addplot[only marks, mark=x, mark size=3.2pt, draw=tpowRed, very thick] coordinates {(0.95, 1.25e26)};
+\node[anchor=south west, font=\tiny, text=tpowRed, align=left] at (axis cs:0.88, 1.38e26) {Unmonitored\\(\$0, clamped)};
+
+% Mode B: 5% episodic ($15.0M/yr, 1.18e26)
+\addplot[only marks, mark=triangle*, mark size=3.2pt, fill=tpowRed, draw=tpowRed] coordinates {(15.0, 1.18e26)};
+\node[anchor=south, font=\tiny, text=tpowRed] at (axis cs:18.0, 1.42e26) {(B) 5\% Episodic};
+
+% Mode D: Pure PoUW inference-only ($19.7M, exact 365d 51.25% = 6.39e25)
+\addplot[only marks, mark=square*, mark size=2.8pt, fill=tpowAmber, draw=tpowAmber!80!black] coordinates {(19.7, 6.39e25)};
+\node[anchor=east, font=\tiny, text=tpowAmber!80!black, align=right] at (axis cs:16.0, 5.2e25) {(D) Pure PoUW\\(51.3\% open)};
+
+% Mode A unfused baseline ($273.5M, exact 365d 61.42% = 7.66e25)
+\addplot[only marks, mark=diamond*, mark size=3.0pt, fill=tpowSlate, draw=tpowSlate] coordinates {(273.5, 7.66e25)};
+\node[anchor=east, font=\tiny, text=tpowSlate, align=right] at (axis cs:225, 6.6e25) {(A) Unfused\\(61.4\% slack)};
+
+% Mode A fleet-calibrated ($273.5M, exact 365d 5.08% = 6.34e24)
+\addplot[only marks, mark=*, mark size=2.8pt, fill=tpowNavy, draw=tpowNavy] coordinates {(273.5, 6.34e24)};
+\node[anchor=south east, font=\tiny, text=tpowNavy, fill=white, inner sep=0.8pt] at (axis cs:240, 6.9e24) {(A) Fleet-cal.\ (5.1\%)};
+
+% Mode A per-chip calibrated ($273.5M, exact 365d 2.18% = 2.72e24)
+\addplot[only marks, mark=*, mark size=3.0pt, fill=tpowTeal, draw=tpowTeal] coordinates {(273.5, 2.72e24)};
+\node[anchor=north east, font=\tiny, text=tpowTeal, align=right] at (axis cs:320, 2.20e24) {(A) Per-chip\\(2.2\%)};
+
+% Mode C Hybrid PoUW + TPoW ($24.0M, exact 365d 5.0% residual = 6.24e24)
+\addplot[only marks, mark=pentagon*, mark size=3.8pt, fill=tpowTeal, draw=tpowNavy, thick] coordinates {(24.0, 6.24e24)};
+\node[anchor=north, font=\tiny\bfseries, text=tpowTeal, align=center] at (axis cs:22.0, 4.4e24) {(C) Hybrid PoUW+TPoW\\(\$24M/yr; $-91.2\%$)};
+
+% Transition arrows
+\draw[->, thick, draw=tpowTeal] (axis cs:20.4, 5.0e25) -- (axis cs:23.4, 8.6e24);
+\draw[->, thick, dashed, draw=tpowNavy] (axis cs:235, 6.34e24) -- (axis cs:31, 6.24e24);
+
+% Future HEM / FlexHEG target box (Regime F)
+\draw[draw=tpowNavy, dashed, fill=tpowLightBlue!70, rounded corners=2pt] (axis cs:1.25, 7.2e23) rectangle (axis cs:10.5, 2.3e24);
+\node[font=\tiny, text=tpowNavy, align=center] at (axis cs:3.6, 1.30e24) {(F) Future HEMs\\(3--7+ yr silicon)};
+
+\end{axis}
+
+% Panel (b): Slack Tightening Waterfall on H100 SXM5
+\begin{axis}[
+    name=plotB,
+    at={(plotA.east)},
+    anchor=west,
+    xshift=2.35cm,
+    width=0.37\textwidth,
+    height=6.7cm,
+    xbar,
+    bar shift=0pt,
+    xmin=0, xmax=79,
+    ymin=0.35, ymax=6.65,
+    bar width=11pt,
+    xlabel={Structural timing slack $s$ (\%)},
+    title={\footnotesize\bfseries (b) H100 slack tightening},
+    title style={yshift=-2pt},
+    label style={font=\footnotesize},
+    tick label style={font=\scriptsize},
+    ytick={1,2,3,4,5,6},
+    yticklabels={
+      {+VRAM wipe\\[-2pt]($E{\le}60\text{ s}$)},
+      {Per-chip cal.\\[-2pt]+ pipelined},
+      {Fleet-cal.\\[-2pt]+ pipelined},
+      {Uncal. + AMX\\[-2pt]+ unpipelined},
+      {Fused vs.\\[-2pt]1,980 MHz cap},
+      {Unfused\\[-2pt]baseline}
+    },
+    yticklabel style={align=right, font=\scriptsize},
+    nodes near coords,
+    nodes near coords style={font=\scriptsize, anchor=west},
+    point meta=explicit symbolic,
+    grid=major,
+    xmajorgrids=true,
+    ymajorgrids=false,
+    grid style={line width=0.3pt, draw=gray!30}
+]
+
+\addplot[fill=tpowRed!75, draw=tpowRed] coordinates {(61.4, 6) [61.4\%]};
+\addplot[fill=tpowAmber!80, draw=tpowAmber!80!black] coordinates {(25.4, 5) [25.4\%]};
+\addplot[fill=tpowAmber!55, draw=tpowAmber!80!black] coordinates {(18.4, 4) [18.4\%]};
+\addplot[fill=tpowNavy!70, draw=tpowNavy] coordinates {(5.1, 3) [5.1\%]};
+\addplot[fill=tpowTeal!75, draw=tpowTeal] coordinates {(2.2, 2) [2.2\%]};
+\addplot[fill=tpowTeal, draw=tpowNavy] coordinates {(0.8, 1) [0.0\%*]};
+
+\end{axis}
+\end{tikzpicture}

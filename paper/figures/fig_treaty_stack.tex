@@ -1,0 +1,60 @@
+\begin{tikzpicture}[
+    font=\footnotesize,
+    >=Stealth,
+    stack/.style={rounded corners=2.5pt, align=left, inner sep=6pt, text width=10.35cm},
+    role/.style={rounded corners=2pt, align=left, inner sep=5pt, text width=5.15cm, font=\scriptsize}
+]
+
+% Left: 4-Layer Composable Treaty Stack using relative positioning (zero overlap!)
+\node[stack, draw=tpowSlate, fill=tpowLightGray] (L1) {%
+  \textbf{Layer 1: Physical Perimeter, Supply Chain \& Facility Accounting}\\[2pt]
+  \scriptsize Wafer / CoWoS packaging \& HBM supply tracking (bounds undeclared shadow clusters) $\bullet$ Declared facility registry $\bullet$ Substation MW metering $\bullet$ Overhead thermal imagery%
+};
+
+\node[stack, draw=tpowAmber!90!black, fill=tpowLightAmber, above=0.56cm of L1] (L2) {%
+  \textbf{Layer 2: Chip Binding, Physical Telemetry \& Interconnect Control}\\[2pt]
+  \scriptsize Near-term (2026--2030): CVM + GPU-CC attestation + Rogowski supply-current probes + RTT/egress certifiers ($<0.1\text{ Gbps}$ blocks DiLoCo) $\bullet$ Long-term (3--7+ yr): open FlexHEG / HEM silicon%
+};
+
+\node[stack, draw=tpowTeal, very thick, fill=tpowLightTeal, above=0.56cm of L2] (L3) {%
+  \textbf{Layer 3: Workload Accounting \& Compute Exhaustion}\ \textcolor{tpowTeal}{\scriptsize\bfseries [TPoW Layer]}\\[2pt]
+  \scriptsize Active serving/training: PoUW + ZK / optimistic training proofs $\bullet$ Idle/paused pools: continuous TPoW + VRAM proof $\bullet$ Intra-inference slack: interleaved TPoW $\bullet$ Calibration: episodic TPoW%
+};
+
+\node[stack, draw=tpowNavy, fill=tpowLightBlue, above=0.56cm of L3] (L4) {%
+  \textbf{Layer 4: Governance, Open Bounds \& Managed-Access Escalation}\\[2pt]
+  \scriptsize Public optimization leaderboards (tightening $\gamma_{\text{kern}}\to 0$) $\bullet$ Versioned per-SKU specs (\texttt{TPoW-v1} Hopper/B200 $\to$ \texttt{TPoW-v2} B300) $\bullet$ Multi-witness logs $\bullet$ CWC-style short-notice OSI%
+};
+
+% Vertical bidirectional coupling arrows with crisp compact tips
+\draw[{Stealth[length=4pt, width=3.5pt]}-{Stealth[length=4pt, width=3.5pt]}, thick, draw=tpowSlate] (L1.north) -- (L2.south);
+\draw[{Stealth[length=4pt, width=3.5pt]}-{Stealth[length=4pt, width=3.5pt]}, thick, draw=tpowSlate] (L2.north) -- (L3.south);
+\draw[{Stealth[length=4pt, width=3.5pt]}-{Stealth[length=4pt, width=3.5pt]}, thick, draw=tpowSlate] (L3.north) -- (L4.south);
+
+% Right: TPoW's Four Deployment Roles widened so titles fit cleanly on single lines
+\node[role, draw=tpowTeal, fill=white, anchor=north west] (R1) at ([xshift=0.90cm]L4.north east) {%
+  \textbf{Role 1: Software Bridge (2026--2030)}\\
+  Deploys on installed H100/H200/B200 fleets before HEM silicon turnover.%
+};
+
+\node[role, draw=tpowTeal, fill=white, below=0.46cm of R1] (R2) {%
+  \textbf{Role 2: Pause Circuit-Breaker}\\
+  Verifies mixed-facility or acute-crisis idle pools without exposing weights.%
+};
+
+\node[role, draw=tpowTeal, fill=white, below=0.46cm of R2] (R3) {%
+  \textbf{Role 3: PoUW Slack Closure}\\
+  Absorbs diurnal idle + 10--60\% serving gap; cuts cost by 91.2\% vs.\ Mode A.%
+};
+
+\node[role, draw=tpowTeal, fill=white, below=0.46cm of R3] (R4) {%
+  \textbf{Role 4: Capability Dynamometer}\\
+  Audits declared GPU count and class independently of vendor datasheets.%
+};
+
+% Clean elbow bus from Layer 3 right edge to all four roles
+\foreach \r in {R1, R2, R3, R4} {
+  \draw[->, thick, draw=tpowTeal] (L3.east) -- ++(0.45, 0) |- (\r.west);
+}
+
+\end{tikzpicture}

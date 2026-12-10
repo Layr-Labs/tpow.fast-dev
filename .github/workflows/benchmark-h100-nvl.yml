@@ -1,0 +1,19 @@
+name: Benchmark h100-nvl
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-h100-nvl-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    uses: ./.github/workflows/benchmark-gpu.yml
+    with:
+      track: h100-nvl
+      # Dedicated, otherwise idle GPU host. benchmark.sh also takes a GPU flock.
+      runs_on: '["self-hosted", "linux", "x64", "tpow-h100-nvl"]'

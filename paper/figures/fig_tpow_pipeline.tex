@@ -1,0 +1,71 @@
+\begin{tikzpicture}[
+    font=\footnotesize,
+    >=Stealth,
+    box/.style={draw=tpowNavy, rounded corners=2pt, fill=tpowLightBlue, align=center, inner sep=4pt, minimum height=1.20cm},
+    gemm/.style={draw=tpowTeal, rounded corners=2pt, fill=tpowLightTeal, align=center, inner sep=4pt, minimum height=1.20cm},
+    qbox/.style={draw=tpowAmber, rounded corners=1.5pt, fill=tpowLightAmber, align=center, inner sep=2.5pt, minimum height=0.82cm, minimum width=0.45cm, font=\scriptsize\bfseries},
+    outbox/.style={draw=tpowNavy, rounded corners=2pt, fill=tpowLightGray, align=center, inner sep=4pt, minimum height=1.20cm},
+    lbl/.style={font=\scriptsize, text=tpowSlate, align=center},
+    arrow/.style={->, thick, draw=tpowSlate}
+]
+
+% Top row: generously spaced nodes so every arrow label sits in clean white space
+\node[box, minimum width=1.65cm] (seed) at (0.0, 0) {\textbf{32 B Seed}\\\scriptsize + stream id\\\scriptsize + 64-bit ctr};
+\node[box, minimum width=2.05cm] (prg) at (2.55, 0) {\textbf{SHA-256 CTR}\\\scriptsize \texttt{"tpow/v1P"}\\\scriptsize 1 comp./32 B};
+\node[gemm, minimum width=1.80cm] (embed) at (5.85, 0) {\textbf{Embed} ($l{=}0$)\\\scriptsize $4096{\times}64$\\\scriptsize 0.39\% ops};
+\node[qbox] (q0) at (7.38, 0) {$q$};
+\node[gemm, minimum width=2.65cm] (hidden) at (9.50, 0) {\textbf{4 Hidden} ($l{=}1..4$)\\\scriptsize $4\times(4096{\times}4096)$\\\scriptsize \textbf{99.42\% ops}};
+\node[qbox] (q4) at (11.45, 0) {$q$};
+\node[gemm, minimum width=1.70cm] (head) at (12.95, 0) {\textbf{Head} ($l{=}5$)\\\scriptsize $32{\times}4096$\\\scriptsize 0.19\% ops};
+\node[outbox, minimum width=1.95cm] (dig) at (16.10, 0) {\textbf{Unit Digest}\\\scriptsize $D_u$ (16 B)\\\scriptsize \texttt{"tpow/v1D"}};
+
+\draw[arrow] (seed) -- (prg);
+\draw[arrow] (prg) -- node[above, lbl, yshift=1pt] {$x_0$\\[-1pt](64 B)} (embed);
+\draw[arrow] (embed) -- (q0);
+\draw[arrow] (q0) -- (hidden);
+\draw[arrow] (hidden) -- (q4);
+\draw[arrow] (q4) -- (head);
+\draw[arrow] (head) -- node[above, lbl, yshift=1pt] {$y_g$\\[-1pt](32 B)} (dig);
+
+% Weight & bias derivation bus cleanly above
+\draw[arrow, dashed, draw=tpowNavy] (prg.north) -- ++(0, 0.58) -| (embed.north);
+\draw[arrow, dashed, draw=tpowNavy] (prg.north) ++(0, 0.58) -| (hidden.north);
+\draw[arrow, dashed, draw=tpowNavy] (prg.north) ++(0, 0.58) -| (head.north);
+\node[anchor=south, lbl, text=tpowNavy] at (7.8, 1.24) {Model weights $W_0..W_5$ (\texttt{64.375 MiB}, \texttt{int8}) \& biases $b_0..b_5$ (\texttt{80.125 KiB}, \texttt{u32}); generated once per seed ($<1\text{ ms}$)};
+
+% Bottom two callout boxes with explicit non-overlapping text widths and clear gutter
+\node[draw=tpowAmber, dashed, rounded corners=2pt, fill=tpowLightAmber!60, align=left, font=\scriptsize, inner sep=5pt, text width=10.0cm, anchor=north west] (qdef) at (-0.82, -1.15) {%
+  \textbf{Exact \texttt{int32} GEMM + Requantization $q(c,b)$:} $|c_j| \le 4096\cdot 128^2 = 2^{26} < 2^{31}$ (overflow-free, schedule-invariant)\\[2pt]
+  $q(c,b) = \mathrm{int8}\big(((\mathrm{u32}(c)+b)\cdot \texttt{0x9E3779B1} \bmod 2^{32}) \gg 24\big)$\\[2pt]
+  Every single bit of $c$ or $b$ flips $q(c,b)$ with probability $1$ (Proposition~3)
+};
+
+\node[draw=tpowNavy, dashed, rounded corners=2pt, fill=tpowLightGray, align=left, font=\scriptsize, inner sep=5pt, text width=5.45cm, anchor=north east] (unitdef) at (17.07, -1.15) {%
+  \textbf{1 Unit = $m{=}16$ Independent Rows}\\
+  2.160 GOP (\texttt{int8}), 328,192 activations\\
+  41.50 SHA-256 comp.\ ($32\,x_0 + 9\,D_u + 0.5\,W$)\\
+  Normative domain: $0 \le u < U_{\max} = 2^{59}$
+};
+
+\draw[->, densely dotted, draw=tpowAmber, thick] (q0.south) -- (q0.south |- qdef.north);
+\draw[->, densely dotted, draw=tpowAmber, thick] (q4.south) -- ++(0,-0.45) -| (qdef.east);
+\draw[->, densely dotted, draw=tpowNavy, thick] (dig.south) -- (dig.south |- unitdef.north);
+
+% Hopper HBM traffic comparison bars cleanly below both boxes
+\begin{scope}[yshift=-4.10cm]
+  \node[anchor=west, font=\scriptsize\bfseries, text=tpowNavy] at (-0.82, 0.72) {Hopper HBM traffic per 8,192-row (512-unit) batch (1,106.0 GOP; ideal compute time 558.8 $\mu$s at 1,979 TOPS):};
+
+  \node[anchor=east, font=\scriptsize] at (3.65, 0.25) {Unfused baseline (14 kernels)};
+  \fill[tpowRed!75] (3.85, 0.08) rectangle (13.65, 0.42);
+  \node[anchor=west, font=\scriptsize, text=tpowRed] at (13.80, 0.25) {\textbf{1,667.9 MiB} (522 $\mu$s H100)};
+
+  \node[anchor=east, font=\scriptsize] at (3.65, -0.22) {Epilogue-fused $q$ ($\le 8$ kernels)};
+  \fill[tpowAmber!85] (3.85, -0.39) rectangle (6.12, -0.05);
+  \node[anchor=west, font=\scriptsize, text=tpowAmber!80!black] at (6.27, -0.22) {\textbf{385.9 MiB} ($-76.9\%$; 121 $\mu$s H100)};
+
+  \node[anchor=east, font=\scriptsize] at (3.65, -0.69) {Fully fused persistent (1 kernel)};
+  \fill[tpowTeal!85] (3.85, -0.86) rectangle (4.98, -0.52);
+  \node[anchor=west, font=\scriptsize, text=tpowTeal] at (5.13, -0.69) {\textbf{$\approx$192 MiB} ($-88.5\%$; 60 $\mu$s H100; up to 4,096 ops/B)};
+\end{scope}
+
+\end{tikzpicture}

@@ -1,0 +1,52 @@
+# H100 NVL: solver notes
+
+Track target: one NVIDIA H100 NVL 94GB (`sm_90a`, 132 SMs, 1,670.5 TOPS dense INT8 at 1,545 MHz reference clock, 3.9 TB/s HBM3, 60 MiB L2, `400 W` board power limit, `<= 2.0` average CPU cores across all timed trials, physical ceiling ~1,988 TOPS at 1,785 MHz max clock).
+
+Record every meaningful run here: what changed, GPU, driver/CUDA version, exact command, score and telemetry, and why it won or failed. Treat notes from earlier contributors and agents as leads, verify them against the live code and re-run before relying on a claim. See [`docs/AUTORESEARCH.md`](../../../docs/AUTORESEARCH.md) for the shared memory protocol.
+
+## What differs from H100 SXM
+
+H100 NVL is the Hopper die of H100 SXM on an air-cooled PCIe card, so `sm_90a` kernels from `solvers/h100-sxm/` build and run unchanged. Port winning kernels from `h100-sxm` (citing the source commit in the log below) and then re-tune, because the limits sit elsewhere. Scores on the two tracks are not comparable.
+
+| | H100 NVL | H100 SXM | Source |
+|---|---|---|---|
+| Board power limit | `400 W` (driver default `310 W`, settable `200-400 W`) | `700 W` (default and maximum) | `[measured]` `nvidia-smi` |
+| Max SM clock | `1,785 MHz` | `1,980 MHz` | `[measured]` `nvidia-smi` |
+| SMs / L2 cache | `132` / `60 MiB` | `132` / `50 MiB` | `[measured]` CUDA device attributes |
+| Dense INT8 peak | `1,670.5 TOPS` (`3,341` with sparsity) | `1,979 TOPS` (`3,958` with sparsity) | `[datasheet]` |
+| HBM3 | `94 GB`, `3.9 TB/s` | `80 GB`, `3.35 TB/s` | `[datasheet]` |
+| Untouched baseline | `646.732 TOPS` at `385.2 W`, `1,191.5 MHz` median SM clock | `854.769 TOPS` at `652.9 W`, `1,721.9 MHz` median SM clock | `[measured]` log below, SXM job `8105` |
+
+The NVL peak equals `528` tensor cores x `2,048` ops per cycle at `1,545 MHz` (`[estimate]`, same arithmetic as the `1,830 MHz` SXM reference), and the dense INT8 ridge point is `1,670.5 TOPS / 3.9 TB/s = 428 ops/byte` (SXM: `591`).
+
+The untouched baseline is `24%` slower here than on SXM and sits on the `400 W` software power cap for the whole trial: its SMs run at `67%` of the maximum clock, against `87%` on SXM. Watts spent moving int32 `C` through HBM are watts the tensor cores do not get, so expect power to bind harder here than bandwidth.
+
+What that means for this track:
+
+* The harness checks `power.limit` against `400 W` (`power_limit_w` in `leaderboards/h100-nvl.json`), the highest limit the card accepts, instead of the driver default. A card left at its `310 W` default fails the hardware gate until the host operator runs `nvidia-smi -pl 400`.
+* The thermal gate is `55 C` here, not `45 C`. With a CUDA context open the idle card holds about `100 W` and levels off at `47-48 C`, so a `45 C` gate never passes: it timed out at `180 s` before 6 of the 7 trials. Same card, same baseline (`[measured]`): `45 C` gate `649.182 TOPS` in a `21 min` run (job `8355`), `50 C` gate `647.260 TOPS` with `46-67 s` waits (job `8359`), `55 C` gate `646.732 TOPS` with `11-22 s` waits and a `4.4 min` run (job `8370`). The three scores span `0.4%`.
+* The Lucid host these numbers come from (`h100-nvl-1-1-cc`) is a confidential-computing VM with GPU CC mode on and DevTools mode off (`nvidia-smi conf-compute -f`, `-d`). Tools that need GPU performance counters are not expected to work there (`ncu` not tried); profile on a non-CC Hopper card.
+
+## Shipped baseline anatomy (`tpow_solver.cu`)
+
+The shipped baseline is identical to `solvers/h100-sxm/tpow_solver.cu`: deliberately unfused, 512 units (`8,192` rows) per batch, 14 kernel launches per batch serialised on one stream. The per-batch HBM traffic tables in [`solvers/h100-sxm/memory/README.md`](../../h100-sxm/memory/README.md) follow from `SPEC.md` shapes alone and apply here unchanged (`1,667.9 MiB` per batch unfused); only the conversion to time changes with bandwidth and clock.
+
+All six weight matrices total `64.375 MiB`, still more than the `60 MiB` L2, so cycling through every layer per batch evicts weights here as on SXM.
+
+## Frontier and experiment log
+
+Record actual measurements only. Leave unmeasured cells blank or `pending`; never copy H100 SXM TOPS into this table without re-running on H100 NVL.
+
+| Date / commit | Hardware & CUDA | Command | Score (TOPS) | % peak | Spread | SM clock / Power / CPU | Hypothesis & change | Verdict |
+|---|---|---|---:|---:|---:|---|---|---|
+| 2026-12-03 / `42a1a70` + the change adding this track | `NVIDIA H100 NVL` (`h100-nvl-1-1-cc`, Slurm job `8370`, GPU `00000000:01:00.0`, persistence mode on, GPU confidential computing on), driver `570.211.01`, CUDA `12.8.1` (`nvcc 12.8.93`), user-level `bubblewrap 0.9.0` | `NVCC=/var/tmp/.../bin/nvcc TPOW_BUILD_SANDBOX=required TPOW_QUIET_WORKER=1 ./benchmark.sh --track h100-nvl` | `646.732` | `38.72%` | `0.027%` | `1,191.5 MHz` SM (`2,619 MHz` mem) / `385.2 W` med (`405.3 W` peak), `68.0 C` max, `SW Power Cap` (`0x4`) / `1.002` max CPU cores | Untouched baseline (`tpow_solver.cu`, identical to `h100-sxm`): unfused cuBLASLt + separate `requant_kernel`, 512-unit batches; `official: true`, `bwrap` + `seccomp`, `512/512` conformance + `7,182/7,182` audits (`0` failures), drand round `34500473`. Worker init took `4.1-6.4 s` per trial (untimed), against `0.3 s` on the SXM host | baseline |
+
+## Known dead ends
+
+(None recorded yet. Record reverted changes with measured deltas and root causes so future contributors and agents skip them.)
+
+## Checks
+
+* Run `tools/cuda-host-test` against `tests/vectors/tpow-v1.json` to check `__host__ __device__` helpers without a GPU.
+* Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
+* Exact algorithmic speedups are allowed and welcome. Document them here.
