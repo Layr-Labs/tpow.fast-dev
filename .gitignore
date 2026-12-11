@@ -1,0 +1,16 @@
+# Rust
+/target
+
+# Build products and fetched toolchains
+/build
+/third_party
+/.cuda
+
+# Benchmark outputs (regenerated on every run)
+/results
+
+# Local state
+.claude/
+.autoresearch
+__pycache__/
+.DS_Store

@@ -1,0 +1,115 @@
+\begin{tikzpicture}[
+    font=\footnotesize,
+    >=Stealth,
+    tva/.style={draw=tpowNavy, rounded corners=2pt, fill=tpowLightBlue, align=center, inner sep=4pt, minimum height=0.95cm},
+    phy/.style={draw=tpowAmber, rounded corners=2pt, fill=tpowLightAmber, align=center, inner sep=4pt, minimum height=1.20cm},
+    encl/.style={draw=tpowTeal, rounded corners=2pt, fill=tpowLightTeal, align=center, inner sep=4pt, minimum height=1.12cm},
+    untr/.style={draw=tpowRed!80, dashed, rounded corners=2pt, fill=tpowLightRed!55, align=center, inner sep=4pt, minimum height=1.20cm},
+    aud/.style={draw=tpowNavy, rounded corners=2pt, fill=white, align=center, inner sep=5pt},
+    lbl/.style={font=\scriptsize, text=tpowSlate, align=center}
+]
+
+% Unified full-width coordinates: x in [0, 16.8]
+
+% --- ENTITY 1: TVA Federation (y in [6.30, 7.95]) ---
+\draw[draw=tpowNavy, thick, rounded corners=3pt, fill=tpowLightBlue!45] (0.0, 6.30) rectangle (16.8, 7.95);
+\node[anchor=north west, font=\scriptsize\bfseries, text=tpowNavy] at (0.20, 7.87) {ENTITY 1: TREATY VERIFICATION AUTHORITY (TVA) FEDERATION ($t$-of-$s$ multi-signatory quorum)};
+
+\node[tva, text width=4.8cm] (beacon) at (2.75, 6.92) {\textbf{Federated BLS Beacon}\\\scriptsize drand quicknet ($\tau_b{=}3\text{ s}$); $r_e, r_c$};
+\node[tva, text width=5.1cm] (tlog)   at (8.40, 6.92) {\textbf{Multi-Witness Transparency Log}\\\scriptsize CT-style append-only; no backdating};
+\node[tva, text width=4.8cm] (reg)    at (14.05, 6.92) {\textbf{Declared Fleet Registry}\\\scriptsize $\text{gpu\_id}_i$, $R_{\min,i}$, hot-rack bounds};
+
+% --- ENTITY 2: Untrusted Datacenter (y in [-0.25, 5.15]) ---
+\draw[draw=tpowRed!80, thick, dashed, rounded corners=3pt, fill=tpowLightRed!18] (0.0, -0.25) rectangle (16.8, 5.15);
+% Concise left-aligned banner strictly left of x=7.4 so SuperRoot arrow at x=9.15 never crosses text!
+\node[anchor=north west, font=\scriptsize\bfseries, text=tpowRed!85!black] at (0.20, 5.05) {ENTITY 2: UNTRUSTED DATACENTER (10,000 H100s)};
+
+% Out-of-band TVA sensors & Cluster Control Plane (y around 3.88)
+\node[phy, text width=6.6cm] (phys) at (3.65, 3.88) {\textbf{Entity 4: Out-of-Band Physical Telemetry}\\\scriptsize Substation MW meter + rack Rogowski current probes\\\scriptsize Out-of-band RTT / egress network certifier};
+
+\node[untr, text width=8.2cm] (ctrl) at (12.15, 3.88) {\textbf{Untrusted Cluster Control Plane (Slurm / K8s)}\\\scriptsize Multicast $r_e$ ($<50\text{ ms}$) $\bullet$ Aggregate Facility Super-Root\\\scriptsize Collect $k{=}32$ Merkle openings/GPU/epoch};
+
+% Per-GPU Attested Execution Cell (y in [0.00, 2.35])
+\draw[draw=tpowTeal, thick, rounded corners=2.5pt, fill=white] (0.30, 0.00) rectangle (16.50, 2.35);
+% Banner strictly left of x=8.8 so dispatch arrow at x=10.10 never crosses text!
+\node[anchor=north west, font=\scriptsize\bfseries, text=tpowTeal] at (0.50, 2.25) {ENTITIES 3 \& 4a: ATTESTED CELL ($\times 10{,}000$; MIG/MPS off)};
+
+\node[encl, text width=5.6cm] (cvm) at (3.50, 0.90) {\textbf{CVM (AMD SEV-SNP / Intel TDX)}\\\scriptsize Measured open runner $\bullet$ RFC 6962 tree (2.05 GiB)\\\scriptsize Sign $\text{claim}_{e,i}$ bound to SPDM nonce};
+
+\node[encl, text width=5.55cm] (gpu) at (13.38, 0.90) {\textbf{NVIDIA H100 SXM5 (CC Mode)}\\\scriptsize $W_0..W_5$ (64.4 MiB) + fused tiles in HBM3\\\scriptsize 700 W stock TDP $\bullet$ ECC on $\bullet$ Hardware RoT};
+
+% Generous PCIe arrow between CVM and GPU
+\draw[<->, very thick, draw=tpowTeal] (cvm.east) -- node[above, lbl, yshift=2pt] {PCIe Gen5 AES-GCM} node[below, lbl, yshift=-2pt] {\textbf{11.66 MiB/s} ($D_u$ only; 0.02\%)} (gpu.west);
+
+% Clean arrows between Entity 1 and Entity 2 (in wide 1.15cm corridor y in [5.15, 6.30]) -- ZERO text crossings!
+\draw[->, thick, draw=tpowNavy] (beacon.south) -- (2.75, 5.92) -- (12.15, 5.92) -- (ctrl.north);
+\node[lbl, fill=white, inner sep=1pt] at (5.55, 6.11) {$r_e$ (start), $r_c$ (challenge)};
+\draw[->, thick, draw=tpowNavy] (9.15, 4.56) -- (9.15, 6.30);
+\node[lbl, anchor=east, fill=white, inner sep=1pt] at (9.02, 5.45) {$\text{SuperRoot}_{e,F}$ (logged $< r_c$)};
+
+% Internal arrows inside Entity 2 -- routed strictly through clear channels with ZERO text crossings!
+\draw[<->, thick, draw=tpowSlate] (10.10, 3.20) -- (10.10, 2.74) -| (10.10, 1.72) -| (5.50, 1.54);
+\node[lbl, fill=tpowLightRed!18, inner sep=1pt] at (8.25, 2.92) {dispatch $r_e$ / collect claims};
+
+% Current waveform arrow: from phys bottom (x=3.65) down to y=2.62, right to x=15.40, down into gpu.north!
+\draw[->, dashed, draw=tpowAmber, thick] (phys.south) -- (3.65, 2.62) -- (15.40, 2.62) -- (15.40, 1.54);
+\node[lbl, text=tpowAmber!85!black, fill=tpowLightRed!18, inner sep=1.5pt] at (13.65, 2.82) {Current waveform cross-check};
+
+% --- ENTITY 5: Offline Auditors (y in [-2.65, -1.00]) ---
+\draw[draw=tpowNavy, thick, rounded corners=3pt, fill=tpowLightGray] (0.0, -2.65) rectangle (16.8, -1.00);
+\node[anchor=north west, font=\scriptsize\bfseries, text=tpowNavy] at (0.20, -1.10) {ENTITY 5: TRUSTLESS OFFLINE AUDITORS \& PUBLIC VERIFIERS (zero shared secrets required)};
+
+\node[aud, text width=15.9cm] (audbox) at (8.40, -2.00) {%
+  \scriptsize 1.\ Verify BLS($r_e, r_c$), log inclusion $< r_c$, CVM/GPU SPDM chain \quad$\bullet$\quad
+  2.\ Recompute $k{=}32$ units/GPU/epoch on CPU (\textbf{121 VNNI} or \textbf{6 AMX} cores / 10k GPUs) \quad$\bullet$\quad
+  3.\ Cross-check $\rho_{e,i}$ vs.\ MW \& Rogowski logs%
+};
+
+\draw[->, thick, draw=tpowNavy] (8.40, -0.25) -- node[right, lbl, xshift=3pt] {Proof bundle + $k$ openings (\textbf{37.2 Mbps} total WAN for 10k GPUs)} (8.40, -1.00);
+
+% --- PIPELINED DOUBLE-BUFFERED EPOCH INSET (generous top margin above GPU bar!) ---
+\begin{scope}[yshift=-5.62cm]
+  \draw[draw=tpowSlate, rounded corners=2pt, fill=white] (0.0, -0.58) rectangle (16.8, 2.26);
+  \node[anchor=north west, font=\scriptsize\bfseries, text=tpowNavy] at (0.20, 2.18) {Pipelined double-buffered epoch schedule (eliminates the $3/63 = 4.76\%$ unpipelined commit-slack tax; not to scale):};
+
+  % Time axis cleanly padded above inset bottom border (-0.58)
+  \draw[->, draw=tpowSlate] (2.2, 0.02) -- (15.8, 0.02) node[right, font=\scriptsize] {time};
+  \draw[draw=tpowSlate] (2.4, -0.06) -- (2.4, 0.10);
+  \node[below, font=\scriptsize] at (2.4, -0.08) {$r_e$ ($0\text{ s}$)};
+
+  \draw[draw=tpowSlate] (7.8, -0.06) -- (7.8, 0.10);
+  \node[below, font=\scriptsize, anchor=north east] at (7.75, -0.08) {$r_{e+1}$ ($60\text{ s}$)};
+
+  \draw[draw=tpowSlate] (9.3, -0.06) -- (9.3, 0.10);
+  \node[below, font=\scriptsize, anchor=north west] at (9.25, -0.08) {$r_c$ ($63\text{ s}$)};
+
+  \draw[draw=tpowSlate] (14.8, -0.06) -- (14.8, 0.10);
+  \node[below, font=\scriptsize] at (14.8, -0.08) {$r_{e+2}$ ($120\text{ s}$)};
+
+  % GPU bar
+  \node[anchor=east, font=\scriptsize\bfseries, text=tpowTeal] at (2.1, 1.38) {GPU};
+  \fill[tpowTeal!30, draw=tpowTeal] (2.4, 1.20) rectangle (7.76, 1.56);
+  \node[font=\scriptsize] at (5.08, 1.38) {Epoch $e$ compute ($E{=}60\text{ s}$)};
+  \fill[tpowNavy!25, draw=tpowNavy] (7.84, 1.20) rectangle (14.76, 1.56);
+  \node[font=\scriptsize] at (11.30, 1.38) {Epoch $e{+}1$ compute ($<5\text{ ms}$ switch dead-time)};
+
+  % Host Buffer A (Epoch e lifecycle)
+  \node[anchor=east, font=\scriptsize\bfseries, text=tpowAmber!85!black] at (2.1, 0.88) {Host Buf A};
+  \fill[tpowAmber!20, draw=tpowAmber] (2.4, 0.72) rectangle (7.8, 1.04);
+  \node[font=\scriptsize] at (5.1, 0.88) {Stream $D_u$ ($e$) $\to$ RFC 6962 tree};
+  \fill[tpowAmber!45, draw=tpowAmber] (7.8, 0.72) rectangle (9.3, 1.04);
+  \node[font=\scriptsize] at (8.55, 0.88) {$\delta$ commit};
+  \fill[tpowLightBlue, draw=tpowNavy] (9.3, 0.72) rectangle (12.1, 1.04);
+  \node[font=\scriptsize] at (10.70, 0.88) {Serve $k$ opens ($e$)};
+  \draw[dashed, draw=tpowSlate!60] (12.1, 0.72) rectangle (14.8, 1.04);
+  \node[font=\scriptsize, text=tpowSlate] at (13.45, 0.88) {free (for $e{+}2$)};
+
+  % Host Buffer B (Epoch e+1 concurrent streaming starting immediately at 60 s!)
+  \node[anchor=east, font=\scriptsize\bfseries, text=tpowNavy] at (2.1, 0.38) {Host Buf B};
+  \draw[dashed, draw=tpowSlate!60] (2.4, 0.22) rectangle (7.8, 0.54);
+  \node[font=\scriptsize, text=tpowSlate] at (5.1, 0.38) {serve $e{-}1$ opens, then free};
+  \fill[tpowNavy!18, draw=tpowNavy] (7.8, 0.22) rectangle (14.8, 0.54);
+  \node[font=\scriptsize] at (11.30, 0.38) {Stream $D_u$ ($e{+}1$) $\to$ RFC 6962 tree (starts at $60\text{ s}$)};
+\end{scope}
+
+\end{tikzpicture}

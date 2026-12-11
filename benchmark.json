@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 2,
+  "name": "tpow-gpu-pow",
+  "tracks": [
+    {
+      "name": "h100-nvl",
+      "description": "TPoW-v1 GPU proof of work on one NVIDIA H100 NVL 94GB (PCIe card, 400 W board power limit). Same bit-exact function, single-process sandbox, random first_unit < 2^40, 2-CPU-core budget, CPU audits, and scoring as h100-sxm, on a card with 43% less board power, so scores are not comparable with h100-sxm. Edit solvers/h100-nvl. Score: median verified effective INT8 TOPS over 5 measured trials after 2 warm-up trials (higher is better).",
+      "category": "cuda",
+      "direction": "+",
+      "editablePaths": [
+        "solvers/h100-nvl"
+      ],
+      "setupCommand": [
+        "bash",
+        "-lc",
+        "./setup.sh --track h100-nvl"
+      ],
+      "benchmarkCommand": [
+        "bash",
+        "-lc",
+        "./benchmark.sh --track h100-nvl"
+      ],
+      "scorePath": "results/h100-nvl/score.json",
+      "maxSubmissionBytes": 8388608,
+      "runner": {
+        "provider": "github-actions",
+        "workflow": "benchmark-h100-nvl.yml",
+        "maxConcurrentWorkflows": 1,
+        "scoreArtifactName": "benchmark-score"
+      },
+      "minScoreImprovementBips": 100
+    }
+  ]
+}

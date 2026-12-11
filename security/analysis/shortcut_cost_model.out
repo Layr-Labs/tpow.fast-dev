@@ -1,0 +1,100 @@
+1. Operand sums leave int8 (Strassen / Winograd need A11+A22 etc.)
+   a+b: range [-256,254], needs 9 bits; best int8 split v = lo + 256*hi
+        hi in {-1,0,1}, density 0.250 (exact 1/4 = 0.250); 2:4 violations: 0.051 (exact 13/256 = 0.051)
+        best any-offset 256-value window covers 0.750 -> overflow density >= 0.250
+   a-b: range [-255,255], needs 9 bits; best int8 split v = lo + 256*hi
+        hi in {-1,0,1}, density 0.250 (exact 1/4 = 0.250); 2:4 violations: 0.051 (exact 13/256 = 0.051)
+        best any-offset 256-value window covers 0.750 -> overflow density >= 0.250
+
+2. One level of Strassen (7 block products instead of 8), A = activations, B = W^T
+   Products with a sum on one side: M2,M3,M4,M5 (4). On both sides: M1,M6,M7 (3).
+   B-side sums are free to precompute (W is fixed for 2^26 rows), but are still 9-bit.
+   dense split                                                         :  20.0 GEMM-equiv vs 8  -> 2.50x the work
+   hi parts on 2:4 sparse tensor cores (optimistic, violations free)   :  13.5 GEMM-equiv vs 8  -> 1.69x the work
+   Lower bound argument: any rank-r bilinear algorithm over Z for 2x2 blocks saves at
+   most 1 - r/8, and keeping either side unsummed forces rank 8 (no saving). The 7
+   lo*lo products alone cost 7; the 13 correction products each have density >= 0.25
+   and cost >= 0.5 on 2:4 sparse INT8 cores (>= 6.5 total). Deeper recursion widens
+   operands further. Scalar ternary corrections on CUDA cores (~0.25*MNK ops at
+   <= 1/16 tensor rate) cost >= 4 GEMM-equivalents each. Strassen is not profitable.
+
+3. Number-format decompositions and algorithmic methods on Hopper (sm_90a)
+   FP8 E4M3 balanced base-16 Karatsuba verified EXACT on all 65,536 int8xint8 pairs:
+     hi in [-8,8], lo in [-8,7], hi+lo in [-15,14] (all exact in E4M3; max |mid prod| = 225)
+    3.00x  FP8 E4M3 balanced base-16 Karatsuba: 3 GEMMs @1x (plus Hopper ~14-bit FP8 acc forces K-chunk <= 32-64)
+    4.00x  FP8 E4M3 naive 2-digit split (lo + 16*hi): 4 GEMMs @1x
+    6.00x  FP8 E4M3 CRT/RNS (primes <= 31 in [-15,15]): 6 primes (86,822,723 > 2^26) or 7 (955,049,953 > 2^27) @1x
+    2.00x  FP16/BF16 (int8 exact; exact FP32 acc needs 4 K-chunks of 1024 so |c_chunk| <= 2^24): 1 GEMM @0.5x
+     infx  INT4 / FP4 / binary: no Hopper wgmma path (INT4 needs >=3-4 GEMMs; binary needs 64)
+    1.00x  2:4 sparse INT8: dense W = W1 + W2, each 2:4 -> 2 GEMMs @2x
+     infx  Winograd-1968 inner product (x+w pairs): operand depends on (row,col) -> not a GEMM; CUDA cores
+     infx  Four-Russians / fixed-W table (t=2 -> 65,536 entries/pair): HBM random gather << 591 ops/B ridge
+
+4. Cross-architecture exact emulation (effective peak TOPS for tpow-v1, datasheet peaks)
+   Architecture         Native INT8   BF16 K-split   FP8 Karatsuba(3x)   NVFP4(>=6x)   Best exact path
+   H100/H200 (sm_90a)          1979            989                 660          n/a    Native INT8 (1,979 TOPS)
+   B200 (sm_100a)              4500           2250                1500         1500    Native INT8 (~4,500 TOPS)
+   B300 (sm_103a)               170           2500                1667         2500    BF16/NVFP4 (~2,500 TOPS) -- DO NOT rank v1
+
+   NVFP4 (E2M1) check for future tpow-v2 design on Blackwell Ultra (B300, ~15 PFLOPS FP4 vs ~5 PFLOPS FP8):
+     E2M1 * 2 integers (15 values): [-12, -8, -6, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6, 8, 12]
+     Full int8 (256 values) with 2 E2M1 digits: max 225 < 256 -> IMPOSSIBLE (needs >= 3 digits)
+     Full int8 with 3 E2M1 digits: uniform-radix Karatsuba fails, but mixed-radix (d0 + 11*d1 + 39*d2)
+       covers all 256 int8 values in 6 NVFP4 GEMMs (verified above -> 1.5 POPS on B200, 2.5 POPS on B300)
+     Naive tpow-v2-fp8 alphabet [-16, 15]:
+       2-digit E2M1*2 naive (4 GEMMs) bases    : [2, 3, 4, 5, 6, 7, 8, 9, 11, 13]
+       2-digit E2M1*2 Karatsuba (3 GEMMs) bases: [4, 5, 6, 7, 8]
+       -> 3 NVFP4 GEMMs @ 15 PFLOPS = 5.0 POPS, tying native B300 FP8! A B300 v2 must
+          target NVFP4 natively or pick an E4M3 integer alphabet that breaks 2-digit E2M1.
+
+5. Supplements beyond the tensor cores (not shortcuts: additional hardware)
+   dp4a on CUDA cores, 64 lanes/SM/clk:    124 TOPS theoretical =  6.2% of tensor peak (shares issue slots, RF and the 700 W budget; realistic gain likely ~0)
+   dp4a on CUDA cores, 128 lanes/SM/clk:    247 TOPS theoretical = 12.5% of tensor peak (shares issue slots, RF and the 700 W budget; realistic gain likely ~0)
+   Host CPU AMX (GPU-only tracks are budgeted at 2 cores; see finding H1 for the bypass):
+       2 cores x 4.0 TOPS/core (repo measurement, register-resident peak) =     8 TOPS =   0.4% of H100 INT8 peak
+     112 cores x 4.0 TOPS/core (repo measurement, register-resident peak) =   448 TOPS =  22.6% of H100 INT8 peak
+
+6. Residue (CRT) Strassen and the accumulator-width bound
+   Moduli 256 x 255 x 253 = 16,515,840: pairwise coprime, centred residues fit int8, so operand
+   sums wrap back into int8 at every level. Verified EXACT on a 64x64 int8 product: 3 Strassen
+   levels per modulus (343 leaf GEMMs each, 8-wide leaves), CRT of the three residues == A @ B.
+   Hidden-layer c: sigma = 349,536 (uniform int8 model), entropy 20.5 bits. The moduli cover
+   |c| <= 8,257,920 = 23.6 sigma (the 2^26 worst case needs a 4th modulus).
+   Cost in dense INT8 GEMM-equivalents, leaf GEMMs only (block additions, reductions, CRT free):
+     k   leaf width   3 moduli   2 moduli
+     0         4096      3.00x      2.00x
+     1         2048      2.62x      1.75x
+     2         1024      2.30x      1.53x
+     3          512      2.01x      1.34x
+     4          256      1.76x      1.17x
+     5          128      1.54x      1.03x
+     6           64      1.35x      0.90x
+     7           32      1.18x      0.79x
+     8           16      1.03x      0.69x
+     9            8      0.90x      0.60x
+   3 moduli: 1.76x at 256-wide leaves (k=4) and 1.18x at 32-wide leaves (k=7, the last size that
+   fills the K=32 of an INT8 wgmma m64nNk32 tile); first below 1x at k=9 (8-wide leaves, a quarter
+   of that K). Nine levels turn each operand byte into (7/4)^9 = 154 leaf-operand bytes per modulus.
+   2 moduli would break even at k=6 (64-wide leaves) but cannot pass the audit:
+     K is odd, so a c that is off by any D != 0 flips q for min(1, |K*D mod 2^32| / 2^24) of the
+     biases b, at least 2^-24 = 5.96e-08 (checked: a shift of +-1 moves the top byte for exactly
+     1 of the 2^24 low words). The audit tolerates a per-activation error rate of 1.5e-09
+     (audit_and_bounds.out, section 4), so at most 2.52% of activations may wrap and any
+     modulus needs P >= 4.48 sigma = 1.57M (2^20.6): as wide as c itself. A kernel at that rate still fails
+     97% of ranked runs; passing half of them takes 2.9e-10 and P >= 2.0M (2^20.9).
+     Two int8 moduli give P <= 65,280 (2^16.0): 93% of activations wrap and 93% get a wrong q.
+   Two's-complement width: 22 bits wrap 2.0e-09 of activations (a 2^22 wrap always flips q,
+   so that alone exceeds the tolerance); 23 bits wrap < 1e-30. FP32 sums are exact below 2^24 =
+   48 sigma and P[a prefix sum reaches 2^24] <= 1e-54 (Azuma-Hoeffding), so the 4-way K-split
+   of the BF16 row guards only the 2^26 worst case.
+
+7. HBM budget per output activation (lookup tables built from a fixed W)
+   One hidden layer over 2^26 rows = 2.252e+15 ops = 1.14 s at 1,979 TOPS. HBM moves 3.35 TB/s,
+   so at most 13.9 B per output activation (H200 at 4.8 TB/s: 19.9 B). This is the ridge
+   point per output: 8,192 ops / 591 ops/B.
+   A table indexed by t input bytes returns one int32 partial sum per output and group of t inputs:
+     t=1: 16 GiB per layer, 4,096 reads = 16,384 B per output = 1,181x the budget (one read per MAC: no work saved)
+     t=2:  2 TiB per layer, 2,048 reads =  8,192 B per output =   591x the budget (1 GiB per input pair; HBM holds 80 GB)
+   Inside the budget only for t >= 1,182 input bytes per lookup.
+   Read from cache instead, a table must fit the 50 MiB L2: at most 256^3 entries, so t <= 3 and one read
+   replaces at most 3 MACs: fewer than one dp4a (4 MACs) on the same CUDA cores (section 5: <= 12.5% of peak).

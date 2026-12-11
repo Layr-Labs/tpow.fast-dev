@@ -1,0 +1,66 @@
+==============================================================================
+1. EXACT OPERATION, BYTE, SHA-256, AND ROOFLINE COUNTS (tpow-v1)
+   ops_row  =   135,004,160  (embed 0.3883%, hidden 99.4175%, head 0.1942%)
+   ops_unit = 2,160,066,560  (2.160067 G int8 ops)
+   ops_trial (2^22 units) = 9.059976e+15 int8 ops (4.578 s @ 1,979 TOPS)
+   weights  =    67,502,080 B (64.375 MiB, 2,109,440 PRG blocks)
+   biases   =        82,048 B (2,564 PRG blocks)
+   digest msg = 560 B -> 9 SHA-256 compressions/unit
+   per-unit SHA-256 compressions: 32 (x0 PRG) + 9 (digest) + 0.50 (W/b amort.) = 41.50
+   at H100 peak (916,175 units/s): 0.0380 G compressions/s (~0.2% of ~20 GH/s GPU SHA-256)
+
+   Hidden-layer (4096x4096) arithmetic intensity vs ridge points (H100 591, H200 412 ops/B):
+     rows= 2048: fused   2048 ops/B  |  unfused    683 ops/B
+     rows= 8192: fused   3277 ops/B  |  unfused    780 ops/B
+     rows=32768: fused   3855 ops/B  |  unfused    809 ops/B
+     rows=65536: fused   3972 ops/B  |  unfused    814 ops/B
+
+==============================================================================
+2. AUDIT SOUNDNESS (n=4,194,304, k=1024 interior samples/trial, 7 timed trials)
+   Endpoints 0 and n-1 are always audited, so a rational adversary fakes only
+   interior units in {1, ..., n-2}. Effective random samples = 7*1024 = 7168.
+
+   f (fake)    F units   exact hypergeom     (1-f)^7168     naive (1-f)^7182
+     1.00%     41943        5.1198e-32      5.1651e-32        4.4871e-32
+     0.50%     20972        2.4750e-16      2.4880e-16        2.3193e-16
+     0.20%      8389        5.8434e-07      5.8576e-07        5.6957e-07
+     0.10%      4194        7.6783e-04      7.6810e-04        7.5742e-04
+     0.05%      2097        2.7735e-02      2.7740e-02        2.7546e-02
+     0.02%       839        2.3832e-01      2.3841e-01        2.3775e-01
+
+==============================================================================
+3. OPTIMAL RANDOMIZED PER-TRIAL CHEATING AGAINST MEDIAN-OF-5 SCORING
+   Workers are fresh and stateless per trial, so they cannot tell warm-up from
+   measured trials. Cheating independently on each trial with probability q shifts
+   the median of 5 measured trials iff >=3 measured trials cheat AND all 7 audits pass.
+
+   f (fake)   opt q*   P(inflate median & pass)   always-cheat   ratio   E[runs to win]
+     1.00%    0.429              3.2631e-15     5.1198e-32  6.4e+16x       3.06e+14
+     0.50%    0.430              1.7388e-08     2.4750e-16  7.0e+07x       5.75e+07
+     0.20%    0.465              2.2939e-04     5.8434e-07  3.9e+02x       4.36e+03
+     0.10%    0.543              8.0935e-03     7.6783e-04  1.1e+01x       1.24e+02
+     0.05%    0.644              6.6516e-02     2.7735e-02  2.4e+00x       1.50e+01
+     0.02%    0.765              2.9842e-01     2.3832e-01  1.3e+00x       3.35e+00
+
+==============================================================================
+4. RARE-ERROR KERNELS: PER-ACTIVATION TO PER-UNIT ERROR AMPLIFICATION
+   Activations per row = 20,512; per unit (16 rows) = 328,192.
+   Assuming independent errors, f_unit = 1 - (1 - p_act)^328192:
+
+   p_act (per elem)    f_unit (unit err)   P(escape always)   P(escape opt-median)
+            1.0e-05           96.24445%          0.000e+00              0.000e+00
+            1.0e-06           27.97754%          0.000e+00              0.000e+00
+            1.0e-07            3.22865%         6.809e-103              1.374e-45
+            1.0e-08            0.32765%          6.072e-11              3.748e-06
+            1.5e-09            0.04922%          2.934e-02              6.898e-02
+            1.0e-09            0.03281%          9.513e-02              1.523e-01
+            1.0e-10            0.00328%          7.904e-01              8.020e-01
+
+==============================================================================
+5. DIGEST TRUNCATION AND PRG DOMAIN BOUNDS
+   Digest length           : 128 bits (SHA-256 truncated to 16 bytes)
+   Single-unit forgery     : 2^128 SHA-256 evaluations
+   Multi-target (1 trial)  : 2^106.0 across 4,194,304 units
+   Multi-target (1 run)    : 2^103.2 across 29,360,128 units
+   PRG blocks per unit     : 32 -> unit domain u < 2^59 (576,460,752,303,423,488)
+   Ranked first_unit range : [0, 2^40), max u in trial < 2^40 + 2^22 << 2^59

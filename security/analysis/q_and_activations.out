@@ -1,0 +1,72 @@
+==============================================================================
+PART A: the map q in isolation (v = c + b mod 2^32, 2^22 random v)
+K = 0x9E3779B1 = 2,654,435,761 (prime=True; floor(2^32/phi) = 0x9E3779B9, diff = 8)
+
+A1. Single-bit sensitivity: P[q(v) != q(v xor 2^k)]  (ideal random byte: 0.996)
+    0:1.000   1:1.000   2:1.000   3:1.000   4:1.000   5:1.000   6:1.000   7:1.000
+    8:1.000   9:1.000  10:1.000  11:1.000  12:1.000  13:1.000  14:1.000  15:1.000
+   16:1.000  17:1.000  18:1.000  19:1.000  20:1.000  21:1.000  22:1.000  23:1.000
+   24:1.000  25:1.000  26:1.000  27:1.000  28:1.000  29:1.000  30:1.000  31:1.000
+   top byte of K*2^k mod 2^32 per bit: 9e 3c 78 f1 e3 c6 8d 1b 37 6e dd bb 77 ef de bc 79 f3 e6 cd 9b 36 6c d8 b1 62 c4 88 10 20 40 80
+   exact proof: all 32 top bytes lie in [0x10, 0xf3] (excludes 0x00 and 0xFF),
+   so P[q(c ^ 2^k, b) != q(c, b)] = 1 deterministically over all 2^64 (c, b) pairs.
+   single weight/input bit flip (delta c = +-2^r * x, |x|<=128): smallest |K*D mod 2^32|
+   is 8,748,032 (2^23.06 at r=7, x=120, D=15360), far above small lattice residues.
+
+A2. Additive lattice structure of K / 2^32:
+    Continued-fraction convergents with |K*P mod 2^32| < 2^20 (up to |c| <= 2^26):
+    P=      2584  K*P mod 2^32 =   -765288 (|.| = 2^19.55)  P[q(v+P)==q(v)] ~ 0.954385
+    P=      4181  K*P mod 2^32 =   +423877 (|.| = 2^18.69)  P[q(v+P)==q(v)] ~ 0.974735
+    P=      6765  K*P mod 2^32 =   -341411 (|.| = 2^18.38)  P[q(v+P)==q(v)] ~ 0.979650
+    P=     10946  K*P mod 2^32 =    +82466 (|.| = 2^16.33)  P[q(v+P)==q(v)] ~ 0.995085
+    P=     50549  K*P mod 2^32 =    -11547 (|.| = 2^13.50)  P[q(v+P)==q(v)] ~ 0.999312
+    P=    364789  K*P mod 2^32 =     +1637 (|.| = 2^10.68)  P[q(v+P)==q(v)] ~ 0.999902
+    P=   2604072  K*P mod 2^32 =       -88 (|.| = 2^ 6.46)  P[q(v+P)==q(v)] ~ 0.999995
+    P=  47238085  K*P mod 2^32 =       +53 (|.| = 2^ 5.73)  P[q(v+P)==q(v)] ~ 0.999997
+    P=  49842157  K*P mod 2^32 =       -35 (|.| = 2^ 5.13)  P[q(v+P)==q(v)] ~ 0.999998
+
+    Smallest |K*D mod 2^32| for offsets D < 2^16 (mean circular byte dist; random ~64.0):
+    D= 50549  |K*D mod 2^32| = 2^13.50  mean dist   0.00  P[equal] 0.999  P[dist<=1] 1.000
+    D= 61495  |K*D mod 2^32| = 2^16.11  mean dist   0.00  P[equal] 0.996  P[dist<=1] 1.000
+    D= 10946  |K*D mod 2^32| = 2^16.33  mean dist   0.00  P[equal] 0.995  P[dist<=1] 1.000
+    D= 39603  |K*D mod 2^32| = 2^16.52  mean dist   0.01  P[equal] 0.994  P[dist<=1] 1.000
+    D= 21892  |K*D mod 2^32| = 2^17.33  mean dist   0.01  P[equal] 0.990  P[dist<=1] 1.000
+    D= 28657  |K*D mod 2^32| = 2^17.43  mean dist   0.01  P[equal] 0.990  P[dist<=1] 1.000
+    -> K matches 2^32/phi through the first 21 Fibonacci convergents (up to 10946),
+       then diverges into rational convergents 50549, 364789, 2604072. q is nearly
+       invariant along that 2-D lattice, but only for EXACT integer offsets on it.
+
+A3. Approximate accumulators are useless: P[q(c+err)=q(c)] for err ~ N(0, s^2)
+    sigma=   0.5: P[same byte] = 0.6827   (P[err==0] = 0.6827, 1/256 = 0.0039)
+    sigma=     1: P[same byte] = 0.3829   (P[err==0] = 0.3829, 1/256 = 0.0039)
+    sigma=     4: P[same byte] = 0.0993   (P[err==0] = 0.0993, 1/256 = 0.0039)
+    sigma=    64: P[same byte] = 0.0064   (P[err==0] = 0.0062, 1/256 = 0.0039)
+    sigma=  4096: P[same byte] = 0.0039   (P[err==0] = 0.0001, 1/256 = 0.0039)
+
+A4. Does the lattice give a shortcut? Evaluating q(c mod P, b) at hidden-layer
+    magnitudes (c ~ N(0, 349500^2), 2^22 samples; 328,192 activations/unit):
+    P=  50549 (15.6 bits): emp P[eq uns]=0.996153  emp P[eq ctr]=0.996158  anal p_err=3.79e-03  unit fail=100.00%
+    P= 364789 (18.5 bits): emp P[eq uns]=0.999918  emp P[eq ctr]=0.999928  anal p_err=7.11e-05  unit fail=100.00%
+    P=2604072 (21.3 bits): emp P[eq uns]=0.999997  emp P[eq ctr]=1.000000  anal p_err=1.02e-09  unit fail=  0.03%
+    Only the 22-bit P = 2,604,072 stays under the 1.5e-9 audit tolerance (centered mod wraps
+    beyond 3.7 sigma), and no narrower modulus can: every wrap flips q with probability
+    >= 2^-24, which forces P >= 1.57M = 2^20.6 against the 20.5 bits of entropy in c
+    (shortcut_cost_model.py, section 6). The lattice discards nothing about c.
+    Conclusion: real algebraic property of q to document, not an attack.
+
+==============================================================================
+PART B: validation of this float64-BLAS pipeline against tests/vectors/tpow-v1.json units [0, 1, 2, 3]: BIT-EXACT (0.6s)
+
+Forward pass on 2048 rows (128 units) of tpow-v1, seed 078bdee851eebf7a...
+
+  crit. values: chi2(255) 99.9% = 330.5 ; chi2(4096) 99.9% = 4381.4 ; |corr| noise ~ 1/sqrt(N)
+  layer   |c| std     max|c| (bits)  act chi2(255)  zero%   mean    col-mean chi2  max|corr| cols  lag1 row corr  corr(x',c)
+  0         43714     235543 (17.8)         226.8  0.388  -0.514      3967.6/4096   0.1035 (N=2048)  +0.0008      -0.0002
+  1        349494    1816082 (20.8)         266.9  0.384  -0.509      4072.8/4096   0.0905 (N=2048)  +0.0000      +0.0017
+  2        349563    1822464 (20.8)         233.4  0.390  -0.495      4257.7/4096   0.1084 (N=2048)  +0.0008      -0.0000
+  3        349700    1849125 (20.8)         245.0  0.393  -0.493      4088.9/4096   0.0943 (N=2048)  -0.0000      +0.0018
+  4        349493    1919822 (20.9)         260.5  0.389  -0.532      4108.6/4096   0.1018 (N=2048)  -0.0011      +0.0003
+  5        350014    1465512 (20.5)         242.5  0.391  -0.864        21.7/32     0.0610 (N=2048)  -0.0089      -0.0015
+
+  bit balance of last hidden activations (MSB..LSB): 0.5002 0.5000 0.4997 0.5001 0.5002 0.5002 0.5002 0.4997
+  max |corr| between any input byte and any head output byte: 0.0929 (noise for 2048 pairs at N=2048: ~0.088)

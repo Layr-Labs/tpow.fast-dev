@@ -1,0 +1,155 @@
+# CPU-only CI: static security/schema/lint checks, Rust reference + harness
+# self-tests (incl. adversarial workers and sandbox escape checks), KATs,
+# security-analysis verification, build-sandbox negative tests (H2/H8), and
+# sandboxed compile + host-emulation checks of every GPU solver. No GPU needed.
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint-and-consistency:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Repo schema, workflow security & track consistency
+        run: python3 tools/check-repo.py
+
+      - name: ShellCheck
+        run: |
+          shellcheck -S warning \
+            setup.sh benchmark.sh \
+            tools/build-solver.sh tools/fetch-cutlass.sh tools/fetch-cuda-redist.sh \
+            tools/test-build-sandbox.sh tools/run-host-test.sh tools/runner-preflight.sh \
+            security/poc/run_cpu_budget_bypass.sh security/poc/runtime_exfil_worker.sh
+
+      - name: Install rustfmt & clippy components
+        run: rustup component add rustfmt clippy
+
+      - name: Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Rust clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      # The runner image ships third-party apt sources (e.g. packages.microsoft.com)
+      # that intermittently fail `apt-get update`; only Ubuntu packages are needed.
+      - name: System packages
+        run: |
+          sudo apt-get update -qq || echo "::warning::apt-get update reported errors; continuing"
+          sudo apt-get install -y -qq bubblewrap jq python3-numpy
+
+      - name: Allow unprivileged user namespaces (for bubblewrap)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      # Smoke test of the ranked host checks (non-strict: a hosted runner is not
+      # an isolated GPU host, so posture checks only warn here).
+      - name: Runner preflight script (smoke)
+        run: tools/runner-preflight.sh
+
+      - name: Rust tests (reference, kernels, harness self-tests)
+        run: cargo test --release --locked
+
+      - name: Known-answer vectors are up to date
+        run: |
+          cargo run --release --locked --bin tpow-kat -- check tests/vectors/tpow-tiny.json
+          cargo run --release --locked --bin tpow-kat -- check tests/vectors/tpow-v1.json
+
+      - name: Independent Python reference agrees (incl. under python3 -O)
+        run: |
+          python3 reference/tpow_ref.py check tests/vectors/tpow-tiny.json
+          python3 reference/tpow_ref.py check tests/vectors/tpow-v1.json 1
+          python3 -O reference/tpow_ref.py check tests/vectors/tpow-tiny.json
+
+      - name: Rust and Python references agree at the unit-domain boundary (SPEC.md §5)
+        run: |
+          set -euo pipefail
+          seed=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+          last=$(( (1 << 61) - 1 ))   # tpow-tiny: u < 2^64 / (m*e/32) = 2^61
+          rust=$(./target/release/tpow-kat digests tpow-tiny "$seed" "$last" 1)
+          py=$(python3 reference/tpow_ref.py digests tpow-tiny "$seed" "$last" 1)
+          echo "rust $rust / python $py"; [[ "$rust" == "$py" ]]
+          ! python3 reference/tpow_ref.py digests tpow-tiny "$seed" $(( 1 << 61 )) 1 2>/dev/null
+
+      - name: Security analysis scripts match checked-in outputs
+        run: |
+          set -euo pipefail
+          diff -u security/analysis/shortcut_cost_model.out \
+            <(python3 -I security/analysis/shortcut_cost_model.py)
+          diff -u security/analysis/audit_and_bounds.out \
+            <(python3 -I security/analysis/audit_and_bounds.py)
+          diff -u \
+            <(sed -E 's/BIT-EXACT \([0-9]+\.[0-9]+s\)/BIT-EXACT (<TIME>)/' security/analysis/q_and_activations.out) \
+            <(python3 -I security/analysis/q_and_activations.py 2048 | sed -E 's/BIT-EXACT \([0-9]+\.[0-9]+s\)/BIT-EXACT (<TIME>)/')
+
+      - name: End-to-end harness run (CPU dev track)
+        run: ./benchmark.sh --track dev-cpu --note ci
+
+      - name: Compile-check AMX microbenchmark
+        run: gcc -O2 -Wall -Wextra -mamx-tile -mamx-int8 -pthread tools/amx-bench/amx.c -o /tmp/amx
+
+      - name: Cache CUDA redistributables
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .cuda
+          key: cuda-redist-12.8.1-${{ hashFiles('tools/fetch-cuda-redist.sh') }}
+
+      - name: Fetch SHA-256-verified CUDA toolchain
+        run: tools/fetch-cuda-redist.sh .cuda
+
+      - name: Cache pinned CUTLASS
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: third_party/cutlass
+          key: cutlass-v3.9.2-${{ hashFiles('tools/fetch-cutlass.sh') }}
+
+      - name: Fetch pinned CUTLASS
+        run: tools/fetch-cutlass.sh
+
+      - name: Build-sandbox security regression tests (H2, H8, symlinks, caps)
+        env:
+          NVCC: .cuda/bin/nvcc
+        run: tools/test-build-sandbox.sh
+
+      - name: Compile every solver for sm_90a (same script and flags as benchmark.sh)
+        env:
+          TPOW_BUILD_SANDBOX: required
+        run: |
+          set -euo pipefail
+          for d in solvers/*/; do
+            NVCC=.cuda/bin/nvcc tools/build-solver.sh "${d%/}" sm_90a "/tmp/solver-$(basename "$d")"
+          done
+
+      - name: Device primitives match the reference (sandboxed host emulation)
+        env:
+          NVCC: .cuda/bin/nvcc
+          TPOW_BUILD_SANDBOX: required
+        run: |
+          set -euo pipefail
+          for d in solvers/*/; do
+            tools/run-host-test.sh "${d%/}" tests/vectors/tpow-tiny.json
+            tools/run-host-test.sh "${d%/}" tests/vectors/tpow-v1.json 1
+          done

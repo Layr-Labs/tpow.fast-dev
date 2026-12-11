@@ -1,0 +1,25 @@
+name: Benchmark h100-sxm-gpucpu
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-h100-sxm-gpucpu-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    # Executor pinned to the DEFAULT BRANCH, never the dispatched submission ref:
+    # a submission can change only solvers/<track>/, and even a forged caller on a
+    # submissions/* branch cannot swap in a modified executor. Runner labels and
+    # shared-host concurrency (serialised with h100-sxm on tpow-h100-sxm) are
+    # derived internally by benchmark-gpu.yml@main. The self-hosted runner group
+    # must allow ONLY benchmark-gpu.yml@refs/heads/main (docs/RUNNER-HARDENING.md §2).
+    # Repository copies under another org/repo must rewrite this owner/repo;
+    # tools/check-repo.py fails CI until they do.
+    uses: Layr-Labs/tpow.fast-dev/.github/workflows/benchmark-gpu.yml@main
+    with:
+      track: h100-sxm-gpucpu
