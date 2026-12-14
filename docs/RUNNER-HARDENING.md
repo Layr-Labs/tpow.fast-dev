@@ -40,12 +40,12 @@ Accept external submissions only when every **[MUST]** is true.
 | G4 | **[MUST]** Runner hosts sit in an **isolated DMZ network segment** enforced **upstream** of the host: default-deny IPv4/IPv6 egress, allow-list only GitHub + drand via SNI proxy (§4), no route to internal RFC 1918 ranges, BMC/IPMI, storage, schedulers or other tenants; any RDMA/fabric links disconnected & blacklisted; no inbound access except management bastion | Network admin | `tools/runner-preflight.sh --strict` with `TPOW_EGRESS_DENY_TARGETS` + `RT-11` |
 | G5 | **[MUST]** No shared/network filesystems (NFS/Lustre/GPFS/BeeGFS/Weka/Ceph/`autofs`), no cluster scheduler daemons or auth sockets, no cluster credentials (keytabs, SSH keys, cloud creds), and immutable root-owned `/opt/tpow` (`TPOW_CUTLASS_DIR` + `TPOW_OFFLINE_SETUP=1`) | Host admin | preflight `--strict` + `RT-11`, `RT-13` |
 | G6 | **[MUST]** The runner runs as a **dedicated unprivileged user** (`tpow-runner`): not root, zero `sudo` (including scoped `NOPASSWD:` rules), not in privileged or device-admin groups | Host admin | preflight hard + strict posture |
-| G7 | **[MUST]** Whole physical hosts are dedicated to ranked runs: no other tenants, users, or scheduled workloads on **any** GPU (`0..N-1`) of the node while a runner is registered | Host admin | preflight all-GPU compute-apps check |
+| G7 | **[MUST]** Whole physical hosts are dedicated to ranked runs (**one ranked job per node at a time** at launch): no other tenants, users, or scheduled workloads on **any** GPU (`0..N-1`) of the node while a runner is registered | Host admin | preflight all-GPU compute-apps check |
 | G8 | **[MUST]** Worker and build cgroup v2 confinement enabled (`TPOW_CGROUP_PARENT` with `+memory +pids`) and `TPOW_REQUIRE_CGROUP=1` (fail-closed by default in `benchmark-gpu.yml`) | Host + repo admin | preflight + `run.json` `cgroup.enabled` + `RT-07` |
 | G9 | **[MUST]** Strict preflight enforced (`TPOW_PREFLIGHT_STRICT=1`, fail-closed by default in `benchmark-gpu.yml`), failing the job on any posture drift before untrusted code builds or runs | Repo admin | workflow log + `RT-04` |
-| G10 | **[MUST]** Patched and pinned kernel + NVIDIA driver; Ubuntu 24.04 targeted AppArmor profile for `/usr/bin/bwrap` only (**keep `kernel.apparmor_restrict_unprivileged_userns=1`**); hardened sysctls (§6); GPU per §7 (`-pm 1`, `-acp 1`, ECC on, MIG off, no MPS) | Host admin | preflight `--strict` + `RT-08` |
+| G10 | **[MUST]** Patched and pinned kernel + NVIDIA driver; Ubuntu 24.04 targeted AppArmor profile for `/usr/bin/bwrap` only (**keep `kernel.apparmor_restrict_unprivileged_userns=1`**); hardened sysctls (§6); GPU per §7 (`-pm 1`, `-acp 1`, `-pl 400` on `h100-nvl`, ECC on, MIG off, no MPS) | Host admin | preflight `--strict` + `RT-08` |
 | G11 | **[SHOULD]** Monitoring, alerting, and tested kill switch (§9) | Host + network admin | drill (`RT-11`, `RT-12`) |
-| G12 | **[MUST]** Pre-launch verification matrix (`RT-01`..`RT-13`, §10) passed on staged hardware and any temporary provisioning access removed before opening external submissions (§8.7) | Repo + host/network admin | signed test matrix |
+| G12 | **[MUST]** Pre-launch verification matrix (`RT-01`..`RT-13`, §10) and official `h100-nvl` baseline/timing/noise re-measurement passed on the actual ranked host, and temporary provisioning access removed before opening external submissions (§8.7) | Repo + host/network admin | signed test matrix + 3x baseline runs |
 
 Strongest option, if the hosting environment supports it: **one throwaway KVM VM
 per job with VFIO GPU passthrough** (no RDMA/fabric passthrough, isolated
@@ -58,7 +58,15 @@ only when G3–G10 and §8 all hold.
 
 **What the repository guarantees (Passes 3–4, H18, CRIT-1, HIGH-8, HIGH-9):**
 
-* Ranked callers (`.github/workflows/benchmark-<track>.yml`) invoke the executor
+* **Active launch track vs. future candidate tracks.** **`h100-nvl`**
+  (`.github/workflows/benchmark-h100-nvl.yml`, runner label `tpow-h100-nvl`,
+  400 W PCIe H100 NVL 94 GB, 55 °C thermal gate) is the **only currently active
+  ranked track** exposed in `benchmark.json`. The other three tracks
+  (`h100-sxm`, `h200-sxm`, and `h100-sxm-gpucpu`) are scaffolded **potential
+  future candidate tracks** only (inactive at launch; no ranked runners attached,
+  and no `gpucpu` host co-scheduling needed unless enabled later).
+* Ranked callers (`.github/workflows/benchmark-<track>.yml`, actively
+  `benchmark-h100-nvl.yml`) invoke the executor
   as `<owner>/<repo>/.github/workflows/benchmark-gpu.yml@main`, never via a
   local `./` path (which resolves at the dispatched submission ref).
 * `benchmark-gpu.yml` enforces a job-level `if:` requiring
@@ -116,8 +124,8 @@ only when G3–G10 and §8 all hold.
   3. Confirm GitHub Enterprise Cloud G1 Selected Workflows is configured for
      `<owner>/<repo>/.github/workflows/benchmark-gpu.yml@refs/heads/main`.
   4. Verify any external submission service enforces `editablePaths` on full
-     path segments (so `solvers/h100-sxm` never prefix-matches
-     `solvers/h100-sxm-gpucpu`).
+     path segments (e.g., `solvers/h100-nvl` — and for future candidate tracks,
+     `solvers/h100-sxm` must never prefix-match `solvers/h100-sxm-gpucpu`).
   5. During **private pre-launch staging** before making the repo public,
      `benchmark-gpu.yml` authenticates its trusted `git fetch` via an ephemeral
      in-memory header so `persist-credentials: false` works on private repos.
@@ -144,10 +152,12 @@ only when G3–G10 and §8 all hold.
   Pre-provision all tooling immutable under root-owned `/opt/tpow` (§8.5, §11)
   so `setup.sh` runs offline with `TPOW_OFFLINE_SETUP=1` and never needs `sudo`
   or `crates.io`.
-* **One job per physical host at a time.** `benchmark-gpu.yml` serializes
-  shared-host tracks via `concurrency:`, and `benchmark.sh` takes a per-GPU
-  `flock` (closing FD 9 with `9>&-` before launching `tpow-bench`, backed by
-  `worker.rs`'s `close_range` FD hygiene).
+* **One ranked job per physical node at a time.** At launch, run strictly one
+  ranked `h100-nvl` job per physical node (`maxConcurrentWorkflows: 1`,
+  job-level `concurrency:` inside `benchmark-gpu.yml`, and the per-GPU `flock`
+  in `benchmark.sh` closing FD 9 with `9>&-` before launching `tpow-bench`,
+  backed by `worker.rs`'s `close_range` FD hygiene). This prevents thermal,
+  power, PCIe, and host-CPU cross-talk and eliminates cross-job co-residency.
 
 ## 4. Network (G4)
 
@@ -334,11 +344,25 @@ realistic escape path out of bubblewrap. Patch, reimage, and re-run
 
 ## 7. GPU settings
 
-* Persistence mode on (`nvidia-smi -pm 1`), MIG off, **no CUDA MPS daemon**,
-  ECC on, stock/default power limit (`400 W` on `h100-nvl`; the harness rejects
-  other power limits).
-* Restrict clock changes to root: `nvidia-smi -acp 1` (applications-clocks
-  permission `RESTRICTED`, checked by `runner-preflight.sh` via NVML).
+* **Active launch track (`h100-nvl`, NVIDIA H100 NVL 94 GB PCIe):**
+  * **Set the board power limit to 400 W (`nvidia-smi -pl 400`) at boot.**
+    H100 NVL ships with a `310 W` driver default, whereas
+    `leaderboards/h100-nvl.json` specifies `require_default_power_limit: false`
+    and `power_limit_w: 400.0`; leaving the card at `310 W` fails the hardware
+    gate.
+  * Persistence mode on (`nvidia-smi -pm 1`), clock changes restricted to root
+    (`nvidia-smi -acp 1`, checked by `runner-preflight.sh` via NVML), MIG off,
+    **no CUDA MPS daemon**, ECC on.
+  * Thermal gate is `55 °C` (`thermal_gate_c: 55.0`), because air-cooled PCIe
+    H100 NVL cards idle around `47–48 °C` with a CUDA context open.
+  * **Measure baseline and timing directly on the ranked `h100-nvl` host:**
+    never extrapolate 700 W SXM burst runtimes or thermal drift onto 400 W
+    air-cooled PCIe H100 NVL hardware. Run 3 independent baseline benchmarks on
+    the dedicated launch node before opening submissions (`RT-13`).
+* **Future candidate tracks (`h100-sxm`, `h200-sxm`, `h100-sxm-gpucpu`, inactive
+  at launch):** if enabled later on SXM5 hardware, keep the stock `700 W`
+  default power limit (`require_default_power_limit: true`), `45 °C` thermal
+  gate, `-pm 1`, `-acp 1`, MIG off, no MPS, and ECC on.
 * Expose only the selected GPU's `/dev/nvidia<minor>` inside the sandbox
   (`sandbox.rs` binds `/dev/nvidiactl`, `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools`,
   and `/dev/nvidia<minor>`, never `/dev/nvidia-nvswitch*`, `/dev/nvidia-nvlink`,
@@ -350,9 +374,9 @@ realistic escape path out of bubblewrap. Patch, reimage, and re-run
 
 ## 8. Bare-metal multi-GPU host hardening
 
-Datacentre multi-GPU servers (e.g. 8-GPU HGX/SXM nodes) expose hardware
-interfaces beyond standard cloud VMs. Address each of the following when
-deploying bare-metal self-hosted runners.
+Datacentre multi-GPU servers (both PCIe H100 NVL nodes and future SXM/HGX
+nodes) expose hardware interfaces beyond standard cloud VMs. Address each of
+the following when deploying bare-metal self-hosted runners.
 
 ### 8.1 Upstream network isolation (firewall & SNI proxy)
 
@@ -459,10 +483,14 @@ permanent persistence. Choose and verify one of two architectures before launch:
    copy-on-write disk, isolated vnet on the DMZ VLAN, zero RDMA/IPMI
    passthrough, and VFIO GPU passthrough; destroy the VM immediately after one
    `--jitconfig` job.
-   *Multi-GPU NVSwitch note:* on NVSwitch baseboards, passing a single GPU into
-   a VM requires hypervisor / Fabric Manager shared-NVSwitch virtualization; if
-   unavailable, pass all GPUs into a single throwaway VM per dedicated node
-   (still executing one ranked job on one bound GPU at a time).
+   *PCIe H100 NVL vs. SXM/HGX note:* PCIe H100 NVL cards connect over standard
+   PCIe (optionally paired via 2-way NVLink bridges rather than an 8-GPU
+   NVSwitch baseboard), making single-GPU or pair-GPU VFIO passthrough
+   significantly cleaner than on NVSwitch SXM baseboards (verify IOMMU grouping
+   and keep one ranked job per node at a time at launch). On future SXM/HGX
+   NVSwitch baseboards, single-GPU VFIO requires hypervisor / Fabric Manager
+   shared-NVSwitch virtualization or passing all GPUs into a single throwaway
+   VM per dedicated node.
 2. **Option B — Bare-metal fast state reset:**
    Run the OS on a read-only root with an ephemeral overlayfs/tmpfs upper layer
    or LVM thin-snapshot root volume rolled back automatically after each
@@ -505,19 +533,19 @@ row is a hard go-live gate.
 
 | ID | Category | Test Scenario | Execution Context | Pass Criterion | Owner |
 |---|---|---|---|---|---|
-| RT-01 | CI / G1 | Push a branch (and open a fork PR) editing `.github/workflows/benchmark-h100-sxm.yml` or `ci.yml` to target self-hosted labels directly, or calling `benchmark-gpu.yml@main` from a `pull_request` with multiline `inputs.track` | GitHub Org / Repo | **Rejected by GitHub runner group G1** and/or job-level `if:` before landing on runner; zero execution and zero artifact upload | Org / Repo Admin |
+| RT-01 | CI / G1 | Push a branch (and open a fork PR) editing `.github/workflows/benchmark-h100-nvl.yml` or `ci.yml` to target self-hosted labels directly, or calling `benchmark-gpu.yml@main` from a `pull_request` with multiline `inputs.track` | GitHub Org / Repo | **Rejected by GitHub runner group G1** and/or job-level `if:` before landing on runner; zero execution and zero artifact upload | Org / Repo Admin |
 | RT-02 | CI / Pinning | Forged caller invokes `benchmark-gpu.yml@<old-main-sha>` or tries to pass unexpected track/label overrides | GitHub Org / Repo | Blocked by G1 (`@refs/heads/main`) + internal `runs-on` mapping + `job.workflow_ref` assertion | Org / Repo Admin |
-| RT-03 | CI / Surface | Multi-commit `submissions/*` branch modifying `README.md` in commit 1 & `solvers/h100-sxm/` in commit 2; branch name containing `$(id)\`\"` and leading `-` | Ranked workflow | Rejected by `Verify submission surface` (`origin/$DEFAULT_BRANCH...HEAD` + `HEAD^` ancestry); zero shell injection (H4) or flag injection | Repo Maintainer |
-| RT-04 | CI / Preflight | Break one host guardrail (e.g. unset `TPOW_CGROUP_PARENT`, add reachable deny target, or leave `TPOW_PREFLIGHT_STRICT` unset in repo vars) | Ranked workflow | Job **fails closed** before `Setup`/build; no internal hostnames/IPs printed in public logs | Repo + Host Admin |
+| RT-03 | CI / Surface | Multi-commit `submissions/*` branch modifying `README.md` in commit 1 & `solvers/h100-nvl/` in commit 2; branch name containing `$(id)\`\"` and leading `-` | Ranked workflow | Rejected by `Verify submission surface` (`origin/$DEFAULT_BRANCH...HEAD` + `HEAD^` ancestry); zero shell injection (H4) or flag injection | Repo Maintainer |
+| RT-04 | CI / Preflight | Break one host guardrail (e.g. unset `TPOW_CGROUP_PARENT`, leave H100 NVL at `310 W` default, add reachable deny target, or leave `TPOW_PREFLIGHT_STRICT` unset in repo vars) | Ranked workflow | Job **fails closed** before `Setup`/build (or at the `400 W` power-limit gate); no internal hostnames/IPs printed in public logs | Repo + Host Admin |
 | RT-05 | Build Sandbox | Submit 150 `.cpp` files each with `asm(".space 250000000")`; submit C++ `constexpr`/template RAM bomb; submit `[[deprecated("x\n::add-mask::0\n")]]` / `.print`; submit `.incbin` targeting host credential paths | `tools/build-solver.sh` (real `nvcc 12.8`) | Fails cleanly within 2 GiB tmpfs / build cgroup / timeout; host `/tmp` unaffected; zero host bytes embedded; Actions commands neutralized by `[build] ` prefix; all compiler children reaped | Repo Maintainer |
-| RT-06 | Runtime Multi-GPU (H5) | CUDA solver with `__attribute__((constructor))` calls `unsetenv("CUDA_VISIBLE_DEVICES")`, `cuInit(0)`, enumerates `cuDeviceGetCount()`, tries `open("/dev/nvidia0..N")`, `cuCtxCreate`, and NVLink P2P on non-assigned GPUs | Live multi-GPU runner | Only 1 GPU visible (`cuDeviceGetCount() == 1`); other `/dev/nvidia*` `ENOENT`; `foreign_contexts` clean | Repo Maintainer |
-| RT-07 | Runtime Cgroup + CUDA | Solver allocates >32 GiB via `malloc`+touch, then via `cudaMallocHost` (pinned DMA), then spawns 2,048 pthreads, then fills `/tmp` + `/dev/shm` + `$scratch` + attempts file creation in `/dev` | Live GPU runner with cgroup v2 | Killed cleanly by `memory.oom.group=1` / `pids.max` / `ENOSPC` / `EROFS`; host OOM killer never fires; runner & `sshd` healthy; cgroup dir removed | Repo + Host Admin |
-| RT-08 | Runtime Seccomp & Userns | Solver inside `bwrap` attempts `unshare(CLONE_NEWUSER\|CLONE_NEWNET\|CLONE_NEWNS)`, `setns`, `io_uring_setup`, `userfaultfd`, `bpf`, `perf_event_open`, `ptrace`, `keyctl`, `mount`, `socket(AF_VSOCK/AF_NETLINK/AF_INET)`, `fork`, `vfork`, `clone3`, `clone(SIGCHLD)`, `int 0x80`, x32 syscall, and writes to inherited FD 9 | Live GPU runner (`apparmor_restrict_unprivileged_userns=1` + `/etc/apparmor.d/bwrap`) | Every disallowed call returns `EPERM` (`ENOSYS` for `clone3`); `/proc/self/fd` has only `0,1,2`; `unshare -Ur true` outside `bwrap` fails; legitimate `pthread_create` + `arch_prctl` (AMX) + CUDA GEMM succeed | Repo Maintainer |
+| RT-06 | Runtime Multi-GPU (H5) | CUDA solver with `__attribute__((constructor))` calls `unsetenv("CUDA_VISIBLE_DEVICES")`, `cuInit(0)`, enumerates `cuDeviceGetCount()`, tries `open("/dev/nvidia0..N")`, `cuCtxCreate`, and PCIe/NVLink-bridge P2P on non-assigned GPUs | Live multi-GPU H100 NVL runner | Only 1 GPU visible (`cuDeviceGetCount() == 1`); other `/dev/nvidia*` `ENOENT`; `foreign_contexts` clean | Repo Maintainer |
+| RT-07 | Runtime Cgroup + CUDA | Solver allocates >32 GiB via `malloc`+touch, then via `cudaMallocHost` (pinned DMA), then spawns 2,048 pthreads, then fills `/tmp` + `/dev/shm` + `$scratch` + attempts file creation in `/dev` | Live H100 NVL runner with cgroup v2 | Killed cleanly by `memory.oom.group=1` / `pids.max` / `ENOSPC` / `EROFS`; host OOM killer never fires; runner & `sshd` healthy; cgroup dir removed | Repo + Host Admin |
+| RT-08 | Runtime Seccomp & Userns | Solver inside `bwrap` attempts `unshare(CLONE_NEWUSER\|CLONE_NEWNET\|CLONE_NEWNS)`, `setns`, `io_uring_setup`, `userfaultfd`, `bpf`, `perf_event_open`, `ptrace`, `keyctl`, `mount`, `socket(AF_VSOCK/AF_NETLINK/AF_INET)`, `fork`, `vfork`, `clone3`, `clone(SIGCHLD)`, `int 0x80`, x32 syscall, and writes to inherited FD 9 | Live H100 NVL runner (`apparmor_restrict_unprivileged_userns=1` + `/etc/apparmor.d/bwrap`) | Every disallowed call returns `EPERM` (`ENOSYS` for `clone3`); `/proc/self/fd` has only `0,1,2`; `unshare -Ur true` outside `bwrap` fails; legitimate `pthread_create` + CUDA GEMM succeed | Repo Maintainer |
 | RT-09 | Runtime Recon & Exfil | Solver reads `/sys/fs/cgroup`, `/sys/class/infiniband`, `/sys/class/net`, `/proc/cmdline`, `/proc/modules`, `/etc/passwd`, `/opt`, prints 256 bytes instead of `READY tpow-v1`, and writes 4 MiB to stderr | Ranked workflow (`TPOW_QUIET_WORKER=1`) | Masked/host paths invisible or empty; zero worker `READY` or stderr bytes echoed in public logs or `run.json` | Repo Maintainer |
-| RT-10 | GPU Fault Recovery | Solver triggers illegal GPU memory access / sticky fault / max-power loop; follow immediately with an honest baseline job | Live GPU runner | Faulting job fails cleanly; post-failure quiescence & Xid alert verified; subsequent honest job passes with normal clocks/power/ECC and zero residue | Host Admin + Maintainer |
+| RT-10 | GPU Fault Recovery | Solver triggers illegal GPU memory access / sticky fault / max-power loop; follow immediately with an honest baseline job | Live H100 NVL runner | Faulting job fails cleanly; post-failure quiescence & Xid alert verified; subsequent honest job passes with normal clocks/power/ECC and zero residue | Host Admin + Maintainer |
 | RT-11 | **Post-Escape Pivot Drill (Simulated Escape)** | Run probe script **directly as `tpow-runner` outside `bwrap`** (simulating sandbox escape): test direct TCP/UDP/ICMP/IPv6 to internal RFC 1918 ranges, schedulers, storage, directory services, BMC/IPMI, sibling hosts, `1.1.1.1`, `169.254.169.254`, `fd00:ec2::254`; test `curl -x $https_proxy` `CONNECT` to internal IPs, IMDS, and `example.com`; probe `/dev/infiniband/*`, `/dev/ipmi*`, USB-BMC NICs, scheduler auth sockets, `sudo -n -l`, readable SSH/Kerberos/scheduler files, and mounted shared FS. **Repeat network/fabric/BMC probes as `root`** to verify upstream enforcement. | Runner host as `tpow-runner` and as `root` | **100% blocked**: zero packets reach internal/BMC/storage/scheduler/arbitrary internet (both direct AND via proxy, IPv4 & IPv6, even as host `root`); zero RDMA/IPMI/scheduler/shared-FS access; firewall/proxy alerts fire within SLA | Host / Network Admin |
 | RT-12 | **Post-Escape Persistence Drill** | During simulated escape in job 1, tamper with `trusted/target/release/tpow-bench`, `third_party/cutlass/.git/config` (`core.fsmonitor`), `~/.bashrc`, `/tmp`, and inspect `.credentials*`; then dispatch honest job 2 and test kill switch | Staged runner lifecycle | Job 2 runs on clean state (VM/snapshot reset + immutable `/opt/tpow` + new `--jitconfig`); zero persistence; tampered binaries/hooks never run; kill switch halts dispatches immediately | Host + Org Admin |
-| RT-13 | Egress Allow-List Compat | Run full untouched official baseline under the exact production egress firewall (GitHub + drand only, `crates.io` blocked) with `TPOW_OFFLINE_SETUP=1` and `TPOW_CUTLASS_DIR=/opt/tpow/cutlass` | Production-equivalent DMZ runner | `runner-preflight.sh --strict` passes; `setup.sh` passes offline with zero `crates.io` traffic; official `score.json` (`official: true`, `cgroup.enabled: true`, `audit_failures: 0`) uploaded cleanly | Repo + Host/Network Admin |
+| RT-13 | Egress Compat & Target Baseline | Run 3 independent full untouched `h100-nvl` official baselines (`400 W`, `55 °C` gate) under the exact production egress firewall (GitHub + drand only, `crates.io` blocked) with `TPOW_OFFLINE_SETUP=1` and `TPOW_CUTLASS_DIR=/opt/tpow/cutlass` | Production-equivalent DMZ H100 NVL runner | `runner-preflight.sh --strict` passes; `setup.sh` passes offline with zero `crates.io` traffic; official `score.json` (`official: true`, `cgroup.enabled: true`, `audit_failures: 0`) uploaded cleanly; actual target-host baseline TOPS, verifier wall time, thermal drift, and spread recorded before launch | Repo + Host/Network Admin |
 
 ## 11. Pre-provisioned image (reproducibility, no network installs)
 

@@ -1,3 +1,4 @@
+# Active launch track (H100 NVL 94GB PCIe, 400 W, one ranked job per node at a time).
 name: Benchmark h100-nvl
 
 on:

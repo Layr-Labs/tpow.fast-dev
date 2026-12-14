@@ -1,5 +1,9 @@
 # Reusable ranked benchmark for one GPU track. Called by benchmark-<track>.yml,
 # which Yukon dispatches for each submission (refs/heads/submissions/*).
+# At launch, h100-nvl is the sole active track in benchmark.json (one ranked
+# job per node at a time); h100-sxm, h200-sxm and h100-sxm-gpucpu remain
+# scaffolded candidate tracks and fail closed in Stage solver unless listed in
+# trusted/benchmark.json.
 #
 # Trust model:
 #   * This executor is called at @main (never the submission ref), and the

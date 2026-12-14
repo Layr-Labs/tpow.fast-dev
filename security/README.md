@@ -13,7 +13,7 @@ Automated Pass 2–4 security regression coverage lives across four test entry p
 * `python3 tools/check-repo.py`: workflow security linter (executor `@main` pinning, strict GitHub-hosted allowlist outside `workflow_call`, `pull_request_target` ban, `${{ }}` upload-artifact path ban, SHA-pinned Actions, git submodule check, explicit official leaderboard caps).
 * `tools/runner-preflight.sh --strict`: live host posture checks (unprivileged user, `bwrap` namespaces, fail-closed all-GPU `nvidia-smi` + `-acp 1`, cgroup v2 `+memory +pids`, RDMA/fabric, IPMI/USB-BMC, scheduler daemons, proxy-aware + IPv6/UDP egress, `sudo -n -l`, credentials, and kernel sysctls).
 
-For live multi-GPU host pre-launch verification (including active multi-GPU H5 poaching, CUDA + cgroup v2 `cudaMallocHost` OOM, post-escape pivot/persistence drills, and GitHub G1 dispatch rejection), see the **`RT-01`..`RT-13` verification matrix** in [`docs/RUNNER-HARDENING.md`](../docs/RUNNER-HARDENING.md#10-pre-launch-verification--red-team-matrix-rt-01rt-13-g12).
+For live multi-GPU host pre-launch verification on the active `h100-nvl` launch track (including active multi-GPU H5 poaching, CUDA + cgroup v2 `cudaMallocHost` OOM, post-escape pivot/persistence drills, GitHub G1 dispatch rejection, and 3x target-host baseline measurement), see the **`RT-01`..`RT-13` verification matrix** in [`docs/RUNNER-HARDENING.md`](../docs/RUNNER-HARDENING.md#10-pre-launch-verification--red-team-matrix-rt-01rt-13-g12).
 
 | Path | Finding | What it checks |
 |---|---|---|

@@ -1,3 +1,5 @@
+# Potential future candidate track (inactive at launch; not registered in
+# benchmark.json and no ranked runners attached until enabled).
 name: Benchmark h100-sxm
 
 on:

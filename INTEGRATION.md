@@ -161,7 +161,7 @@ The verifier samples shares at random and recomputes them. A fake share is a fal
 * **Physical bound (assumes the least).** Use dense INT8 peak at maximum boost clock: `2,205 TOPS`, or `1,020,802` units/s on H100 SXM. The only assumption left is that no exact algorithm beats dense INT8 GEMM on the chip (`docs/SECURITY-REVIEW.md` §3).
 * **Empirical bound.** Use the best confirmed *sustained* leaderboard score plus a margin. This is tighter, but it depends on the public frontier staying ahead of private kernels, and it needs the sustained hot-box measurement in `docs/SECURITY-REVIEW.md` M1 rather than the burst score.
 
-Example with today's measured baseline (`850.714 TOPS`, `393,837` units/s) against the physical bound: a 60 s epoch yields ~`23.63 M` units, and `rho = 850.714 / 2,205 = 38.6%`. The verifier can then rule out covert use of only up to `61.4%` of the chip. That gap is why this challenge exists: every TOPS the public frontier gains goes straight into `rho` for honest operators.
+Example with the pre-launch H100 SXM reference baseline (`850.714 TOPS`, `393,837` units/s) against the H100 SXM physical bound: a 60 s epoch yields ~`23.63 M` units, and `rho = 850.714 / 2,205 = 38.6%`. On H100 NVL (the active launch track at `400 W`, physical ceiling `~1,988 TOPS` at `1,785 MHz`), the pre-launch reference baseline (`646.732 TOPS`, `299,404` units/s; official ranked-host baseline measured before launch) gives `rho = 646.732 / 1,988 = 32.5%`. In either case the verifier can rule out covert use only up to `1 - rho` of the chip. That gap is why this challenge exists: every TOPS the public frontier gains goes straight into `rho` for honest operators.
 
 ### 8.2 Openings per epoch
 

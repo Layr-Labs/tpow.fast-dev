@@ -1,6 +1,6 @@
 {
   "name": "h100-sxm",
-  "description": "TPoW-v1 on one NVIDIA H100 SXM5 80GB (700 W, stock clocks and power limit). GPU-only: the worker may average at most 2 CPU cores during the timed window. Score: median verified effective INT8 TOPS over 5 measured trials of 2^22 units.",
+  "description": "Candidate future track (inactive at launch until dedicated H100 SXM runners are attached): TPoW-v1 on one NVIDIA H100 SXM5 80GB (700 W, stock clocks and power limit). GPU-only: the worker may average at most 2 CPU cores during the timed window. Score: median verified effective INT8 TOPS over 5 measured trials of 2^22 units.",
   "function": "tpow-v1",
   "gpu": {
     "name_must_contain": [
