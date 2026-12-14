@@ -1,6 +1,6 @@
 {
   "name": "h100-sxm-gpucpu",
-  "description": "RED-TEAM variant: TPoW-v1 on one H100 SXM5 with the whole host CPU available (no CPU core budget; single-process sandbox, so use threads rather than fork). The gap to the h100-sxm track measures how much a CPU next to the GPU can contribute. Score: median verified effective INT8 TOPS over 5 measured trials of 2^22 units. The physical ceiling includes a 600 TOPS host-CPU allowance (2 x 56-core Sapphire Rapids x ~4 TOPS AMX + margin); re-measure on the ranked host with tools/amx-bench.",
+  "description": "Candidate future red-team track (inactive at launch until dedicated H100 SXM runners are attached): TPoW-v1 on one H100 SXM5 with the whole host CPU available (no CPU core budget; single-process sandbox, so use threads rather than fork). The gap to the h100-sxm track measures how much a CPU next to the GPU can contribute. Score: median verified effective INT8 TOPS over 5 measured trials of 2^22 units. The physical ceiling includes a 600 TOPS host-CPU allowance (2 x 56-core Sapphire Rapids x ~4 TOPS AMX + margin); re-measure on the ranked host with tools/amx-bench.",
   "function": "tpow-v1",
   "gpu": {
     "name_must_contain": [

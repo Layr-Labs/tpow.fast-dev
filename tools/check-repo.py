@@ -24,7 +24,7 @@ EXPR_RE = re.compile(r"\$\{\{.*?\}\}", re.DOTALL)
 DISALLOWED_SOLVER_SEGMENTS = {"", ".", "..", ".git", ".gitattributes", ".gitmodules"}
 
 # Strict allowlist of GitHub-hosted runner labels permitted in non-workflow_call
-# workflows. Any other string (including custom labels such as "tpow-h100-sxm"),
+# workflows. Any other string (including custom labels such as "tpow-h100-nvl"),
 # list, dict (runner group), or expression is treated as self-hosted (Pass 4, HIGH-9).
 GITHUB_HOSTED_RUNNERS = {
     "ubuntu-24.04",
@@ -419,6 +419,43 @@ def check_leaderboards() -> dict[str, dict]:
     return lbs
 
 
+BENCHMARK_JSON_KEYS = {"schemaVersion", "name", "tracks"}
+BENCHMARK_TRACK_KEYS = {
+    "name",
+    "description",
+    "category",
+    "direction",
+    "editablePaths",
+    "setupCommand",
+    "benchmarkCommand",
+    "scorePath",
+    "maxSubmissionBytes",
+    "minScoreImprovementBips",
+    "runner",
+}
+BENCHMARK_RUNNER_KEYS = {
+    "provider",
+    "workflow",
+    "maxConcurrentWorkflows",
+    "scoreArtifactName",
+}
+DEFAULT_MAX_SUBMISSION_BYTES = 8 * 1024 * 1024
+
+
+def _check_track_caller_workflow(wf_name: str, wf: dict, track_name: str) -> None:
+    wf_jobs = wf.get("jobs") or {}
+    if set(wf_jobs.keys()) != {"benchmark"}:
+        err(f".github/workflows/{wf_name}: must define only the single 'benchmark' job, got {sorted(wf_jobs.keys())}")
+    bench_job = wf_jobs.get("benchmark") or {}
+    if not EXECUTOR_RE.match(str(bench_job.get("uses") or "")):
+        err(f".github/workflows/{wf_name}: must call <owner>/<repo>/{EXECUTOR_PATH}@main")
+    with_block = bench_job.get("with") or {}
+    if with_block.get("track") != track_name:
+        err(f".github/workflows/{wf_name}: with.track must equal {track_name!r}")
+    if "runs_on" in with_block:
+        err(f".github/workflows/{wf_name}: must not pass runs_on (derived internally by benchmark-gpu.yml)")
+
+
 def check_benchmark_json(lbs: dict[str, dict], workflows: dict[str, dict]) -> None:
     path = ROOT / "benchmark.json"
     try:
@@ -426,6 +463,12 @@ def check_benchmark_json(lbs: dict[str, dict], workflows: dict[str, dict]) -> No
     except Exception as e:
         err(f"benchmark.json: invalid JSON: {e}")
         return
+    if not isinstance(bj, dict):
+        err("benchmark.json: top-level JSON must be an object")
+        return
+    unknown_top = set(bj.keys()) - BENCHMARK_JSON_KEYS
+    if unknown_top:
+        err(f"benchmark.json: unknown top-level keys {sorted(unknown_top)} (Yukon schemaVersion 2)")
     if bj.get("schemaVersion") != 2:
         err(f"benchmark.json: expected schemaVersion 2, got {bj.get('schemaVersion')!r}")
     tracks = bj.get("tracks")
@@ -434,7 +477,14 @@ def check_benchmark_json(lbs: dict[str, dict], workflows: dict[str, dict]) -> No
         return
 
     seen_names: set[str] = set()
+    active_workflows: set[str] = set()
     for t in tracks:
+        if not isinstance(t, dict):
+            err("benchmark.json: each track entry must be a JSON object")
+            continue
+        unknown_t = set(t.keys()) - BENCHMARK_TRACK_KEYS
+        if unknown_t:
+            err(f"benchmark.json ({t.get('name')!r}): unknown track keys {sorted(unknown_t)} (Yukon schemaVersion 2)")
         name = t.get("name")
         if not isinstance(name, str) or not TRACK_RE.match(name):
             err(f"benchmark.json: invalid track name {name!r}")
@@ -471,6 +521,12 @@ def check_benchmark_json(lbs: dict[str, dict], workflows: dict[str, dict]) -> No
                 err(f"benchmark.json ({name}): leaderboards/{name}.json must have sandbox='bwrap'")
 
         runner = t.get("runner") or {}
+        if not isinstance(runner, dict):
+            err(f"benchmark.json ({name}): runner must be an object")
+            runner = {}
+        unknown_r = set(runner.keys()) - BENCHMARK_RUNNER_KEYS
+        if unknown_r:
+            err(f"benchmark.json ({name}): unknown runner keys {sorted(unknown_r)} (Yukon schemaVersion 2)")
         if runner.get("provider") != "github-actions":
             err(f"benchmark.json ({name}): runner.provider must be 'github-actions'")
         if runner.get("scoreArtifactName") != "benchmark-score":
@@ -479,20 +535,30 @@ def check_benchmark_json(lbs: dict[str, dict], workflows: dict[str, dict]) -> No
         if wf_name not in workflows:
             err(f"benchmark.json ({name}): missing workflow .github/workflows/{wf_name}")
         else:
-            wf = workflows[wf_name]
-            wf_jobs = wf.get("jobs") or {}
-            if set(wf_jobs.keys()) != {"benchmark"}:
-                err(f".github/workflows/{wf_name}: must define only the single 'benchmark' job, got {sorted(wf_jobs.keys())}")
-            bench_job = wf_jobs.get("benchmark") or {}
-            if not EXECUTOR_RE.match(str(bench_job.get("uses") or "")):
-                err(f".github/workflows/{wf_name}: must call <owner>/<repo>/{EXECUTOR_PATH}@main")
-            with_block = bench_job.get("with") or {}
-            if with_block.get("track") != name:
-                err(f".github/workflows/{wf_name}: with.track must equal {name!r}")
-            if "runs_on" in with_block:
-                err(f".github/workflows/{wf_name}: must not pass runs_on (derived internally by benchmark-gpu.yml)")
+            active_workflows.add(wf_name)
+            _check_track_caller_workflow(wf_name, workflows[wf_name], name)
 
         check_solver_tree(ROOT / "solvers" / name, max_bytes=max_bytes)
+
+    # Also lint and security-check scaffolded candidate track workflows (not yet
+    # registered in benchmark.json) so inactive candidate tracks stay consistent.
+    for wf_name, wf in sorted(workflows.items()):
+        if wf_name in active_workflows or wf_name == "benchmark-gpu.yml":
+            continue
+        if not (wf_name.startswith("benchmark-") and wf_name.endswith(".yml")):
+            continue
+        cand_track = wf_name[len("benchmark-") : -len(".yml")]
+        if not TRACK_RE.match(cand_track):
+            err(f".github/workflows/{wf_name}: invalid candidate track name {cand_track!r}")
+            continue
+        _check_track_caller_workflow(wf_name, wf, cand_track)
+        if cand_track not in lbs:
+            err(f".github/workflows/{wf_name}: missing candidate leaderboards/{cand_track}.json")
+        else:
+            lb = lbs[cand_track]
+            if lb.get("official") is not True or lb.get("sandbox") != "bwrap":
+                err(f".github/workflows/{wf_name}: candidate leaderboards/{cand_track}.json must have official=true and sandbox='bwrap'")
+        check_solver_tree(ROOT / "solvers" / cand_track, max_bytes=DEFAULT_MAX_SUBMISSION_BYTES)
 
 
 def check_vectors() -> None:

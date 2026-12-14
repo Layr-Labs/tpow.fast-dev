@@ -4,7 +4,7 @@
   "tracks": [
     {
       "name": "h100-nvl",
-      "description": "TPoW-v1 GPU proof of work on one NVIDIA H100 NVL 94GB (PCIe card, 400 W board power limit). Same bit-exact function, single-process sandbox, random first_unit < 2^40, 2-CPU-core budget, CPU audits, and scoring as h100-sxm, on a card with 43% less board power, so scores are not comparable with h100-sxm. Edit solvers/h100-nvl. Score: median verified effective INT8 TOPS over 5 measured trials after 2 warm-up trials (higher is better).",
+      "description": "TPoW-v1 GPU proof of work on one NVIDIA H100 NVL 94GB (PCIe card, 400 W board power limit, 55 C thermal gate). Compute 2^22 unit digests of a seeded pseudorandom int8 MLP (d=4096, 4 hidden layers; dense INT8 GEMM with exact int32 accumulation; bit-exact, no tolerance) as fast as possible. Fresh sandboxed single-process worker per trial (threads allowed, no fork); private seed and random first_unit < 2^40 are revealed only after READY; timing is external; 1,024 random interior units plus endpoints are audited on the CPU per trial. GPU-only: at most 2 CPU cores on average. Edit solvers/h100-nvl. Score: median verified effective INT8 TOPS over 5 measured trials after 2 warm-up trials (higher is better).",
       "category": "cuda",
       "direction": "+",
       "editablePaths": [

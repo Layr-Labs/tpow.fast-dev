@@ -2,14 +2,14 @@
 
 # The GPU proof-of-work challenge (TPoW-v1)
 
-**Write the fastest bit-exact INT8 tensor-core implementation of TPoW-v1 on H100 SXM, H100 NVL, H200 SXM, and H100 + host CPU.**
+**Write the fastest bit-exact INT8 tensor-core implementation of TPoW-v1 on H100 NVL (active launch track), with future candidate tracks for H100 SXM, H200 SXM, and H100 + host CPU.**
 
 <p>
   <a href="https://github.com/Lucid-Computing/autoresearch-challenge-tpow/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Lucid-Computing/autoresearch-challenge-tpow/ci.yml?branch=main&style=for-the-badge&label=CI&logo=githubactions&logoColor=white"></a>
   <a href="SPEC.md"><img alt="Spec: TPoW-v1 frozen" src="https://img.shields.io/badge/spec-TPoW--v1%20frozen-1B3BFF?style=for-the-badge"></a>
   <a href="paper/tpow_paper.pdf"><img alt="Paper: 27-page PDF" src="https://img.shields.io/badge/paper-27--page%20PDF-0B0B0B?style=for-the-badge"></a>
   <br>
-  <a href="benchmark.json"><img alt="Tracks: H100 | H200 | GPU+CPU" src="https://img.shields.io/badge/tracks-H100%20%7C%20H200%20%7C%20GPU%2BCPU-0B0B0B?style=for-the-badge"></a>
+  <a href="benchmark.json"><img alt="Active track: H100 NVL (candidate: SXM / H200 / GPU+CPU)" src="https://img.shields.io/badge/track-H100%20NVL%20(active)-0B0B0B?style=for-the-badge"></a>
   <a href="tools/build-solver.sh"><img alt="CUDA 12.4+" src="https://img.shields.io/badge/CUDA-%3E%3D%2012.4-76B900?style=for-the-badge&logo=nvidia&logoColor=white"></a>
   <a href="LICENSE"><img alt="Licence: Apache-2.0" src="https://img.shields.io/badge/licence-Apache--2.0-D22128?style=for-the-badge&logo=apache&logoColor=white"></a>
 </p>
@@ -18,9 +18,9 @@
 
 </div>
 
-This is a Lucid Computing x Yukon collaborative autoresearch challenge (status: pre-launch). Scores are verified effective INT8 TOPS on dedicated leaderboards for `h100-sxm`, `h100-nvl`, `h200-sxm`, and the `h100-sxm-gpucpu` red-team track.
+This is a Lucid Computing x Yukon collaborative autoresearch challenge (status: pre-launch). The **sole active launch track is `h100-nvl`** (`NVIDIA H100 NVL 94GB` PCIe at `400 W`, `<= 55 C` thermal gate, one ranked job per node at a time). Additional tracks (`h100-sxm`, `h200-sxm`, and the `h100-sxm-gpucpu` red-team track) are scaffolded in the repository as **potential future candidate tracks** and remain inactive at launch until dedicated runners are attached.
 
-The normative specification ([`SPEC.md`](SPEC.md)), trusted harness ([`src/harness/`](src/harness)), and reference implementations (Rust, Python/NumPy, CUDA) are complete. Untouched H100 SXM baselines are measured on Lucid hardware (`850.714 TOPS`, `42.99%` of peak on `h100-sxm`; `850.279 TOPS`, `42.97%` on `h100-sxm-gpucpu`; `NVIDIA H100 80GB HBM3`, driver `580.173.02`, CUDA `12.8.1`, commit `fa32f17`). The same baseline scores `646.732 TOPS` on `h100-nvl` (`38.72%` of that card's `1,670.5 TOPS` peak; `NVIDIA H100 NVL` at `400 W`, driver `570.211.01`). The `h200-sxm` baseline awaits H200 hardware.
+The normative specification ([`SPEC.md`](SPEC.md)), trusted harness ([`src/harness/`](src/harness)), and reference implementations (Rust, Python/NumPy, CUDA) are complete. On pre-launch development hardware, the untouched baseline scored `646.732 TOPS` on `h100-nvl` (`38.72%` of that card's `1,670.5 TOPS` peak; `NVIDIA H100 NVL` at `400 W`, driver `570.211.01`, CUDA `12.8.1`), and `850.714 TOPS` / `850.279 TOPS` on candidate H100 SXM hardware (`42.99%` / `42.97%` of SXM peak; `NVIDIA H100 80GB HBM3`, driver `580.173.02`, CUDA `12.8.1`, commit `fa32f17`). Because the pre-launch reference runs were collected on separate development machines, the **official `h100-nvl` baseline score, verifier runtime, and run-to-run noise/thermal profile will be re-measured and recorded on the dedicated ranked `h100-nvl` host before opening submissions**. The candidate `h200-sxm` baseline awaits H200 hardware.
 
 ## Why TPoW
 
@@ -38,7 +38,7 @@ The challenge produces three concrete outputs:
 
 1. A public, reproducible throughput bound per GPU model, with the gap to the datasheet peak visible.
 2. A library of leading kernels behind one C ABI ([`worker/tpow_solver.h`](worker/tpow_solver.h)), so callers can dispatch the fastest verified solver for their GPU.
-3. A red-team measurement of how much a host CPU beside the GPU can add (`h100-sxm-gpucpu`).
+3. A red-team measurement of how much a host CPU beside the GPU can add (candidate future track `h100-sxm-gpucpu`).
 
 > [!IMPORTANT]
 > A throughput bound alone does not prove a chip did not train. Deployment also requires chip binding (confidential-computing attestation paired with external power and network telemetry), strict epoch deadlines, and continuous VRAM-occupancy proofs (fused `TPoW-v1` uses `< 0.4%` of 80 GB HBM3). Those layers sit outside this leaderboard and are analysed in [`INTEGRATION.md`](INTEGRATION.md), [`docs/RESEARCH.md`](docs/RESEARCH.md) (§8), and [the technical paper](paper/tpow_paper.pdf).
@@ -67,15 +67,15 @@ Normative definition: [`SPEC.md`](SPEC.md). Known-answer vectors: [`tests/vector
 
 | Implementation | Hardware | Effective INT8 TOPS | Conditions / source |
 | --- | --- | --- | --- |
-| Dense INT8 datasheet peak (`1,830 MHz` ref) | H100 SXM5 / H200 SXM | `1,979` (ceiling `~2,205` at `1,980 MHz` boost) | Vendor spec, stock `700 W` |
-| Dense INT8 datasheet peak (`1,545 MHz` ref) | H100 NVL | `1,670.5` (ceiling `~1,988` at `1,785 MHz` max clock) | Vendor spec (`3,341 TOPS` with sparsity), `400 W` |
-| Shipped baseline (`cuBLASLt` + separate requant) | H100 SXM (`h100-sxm` / `h100-sxm-gpucpu`) | `850.714` (`42.99%`) / `850.279` (`42.97%`) | Measured, commit `fa32f17`, CUDA `12.8.1` |
-| Shipped baseline (`cuBLASLt` + separate requant) | H100 NVL (`h100-nvl`) | `646.732` (`38.72%` of the NVL peak) | Measured at the `400 W` cap, driver `570.211.01`, CUDA `12.8.1`, identical baseline source |
-| Shipped baseline (`cuBLASLt` + separate requant) | H200 SXM (`h200-sxm`) | pending H200 hardware | Identical baseline source |
+| Dense INT8 datasheet peak (`1,545 MHz` ref) | **H100 NVL (active launch track)** | `1,670.5` (ceiling `~1,988` at `1,785 MHz` max clock) | Vendor spec (`3,341 TOPS` with sparsity), `400 W` |
+| Shipped baseline (`cuBLASLt` + separate requant) | **H100 NVL (`h100-nvl`, active)** | `646.732` (`38.72%` of NVL peak; pre-launch ref) | Pre-launch dev host (`400 W`, driver `570.211.01`, CUDA `12.8.1`); official ranked-host baseline pending pre-launch measurement |
+| Dense INT8 datasheet peak (`1,830 MHz` ref) | H100 SXM5 / H200 SXM (candidate tracks) | `1,979` (ceiling `~2,205` at `1,980 MHz` boost) | Vendor spec, stock `700 W` |
+| Shipped baseline (`cuBLASLt` + separate requant) | H100 SXM (`h100-sxm` / `h100-sxm-gpucpu`, candidate) | `850.714` (`42.99%`) / `850.279` (`42.97%`) | Pre-launch dev host, commit `fa32f17`, CUDA `12.8.1` |
+| Shipped baseline (`cuBLASLt` + separate requant) | H200 SXM (`h200-sxm`, candidate) | pending H200 hardware | Identical baseline source |
 | CPU reference (`tpow-cpu-solver`, AVX-512 VNNI) | 4 vCPU Xeon | `0.38` (`~95 GOPS/core`) | Measured, `tpow-kat` |
-| Intel AMX register-resident (`tools/amx-bench`) | Xeon Platinum 8480CL (1T / 16T) | `6.66` / `53.2` (`3.32`/thread; `~4` at `2.1 GHz`) | Measured on Lucid H100 host |
+| Intel AMX register-resident (`tools/amx-bench`) | Xeon Platinum 8480CL (1T / 16T) | `6.66` / `53.2` (`3.32`/thread; `~4` at `2.1 GHz`) | Measured on pre-launch dev host |
 
-The shipped baseline writes a `128 MiB` `int32` matrix to HBM and reads it back on every hidden and embed layer (`1,667.9 MiB` per 8,192-row batch) while hitting the `700 W` software power cap (`1,714.8 MHz` median SM clock). Fusing `q` into a Hopper `wgmma` + TMA epilogue removes `76.9%` of full-batch HBM traffic (`76%` to `80%` on hidden layers, down to `~192 MiB` / `-88.5%` with persistent L2-resident fusion) and frees board wattage for higher SM clocks. Exact roofline breakdowns live in [`solvers/h100-sxm/memory/README.md`](solvers/h100-sxm/memory/README.md), [`solvers/h200-sxm/memory/README.md`](solvers/h200-sxm/memory/README.md), and [`solvers/h100-sxm-gpucpu/memory/README.md`](solvers/h100-sxm-gpucpu/memory/README.md).
+The shipped baseline writes a `128 MiB` `int32` matrix to HBM and reads it back on every hidden and embed layer (`1,667.9 MiB` per 8,192-row batch) while riding the board software power cap (`400 W` / `1,191.5 MHz` pre-launch median SM clock on `h100-nvl`; `700 W` / `1,714.8 MHz` on SXM). Fusing `q` into a Hopper `wgmma` + TMA epilogue removes `76.9%` of full-batch HBM traffic (`76%` to `80%` on hidden layers, down to `~192 MiB` / `-88.5%` with persistent L2-resident fusion) and frees board wattage for higher SM clocks. Exact roofline breakdowns live in [`solvers/h100-nvl/memory/README.md`](solvers/h100-nvl/memory/README.md) (active launch track), plus candidate track notes in [`solvers/h100-sxm/memory/README.md`](solvers/h100-sxm/memory/README.md), [`solvers/h200-sxm/memory/README.md`](solvers/h200-sxm/memory/README.md), and [`solvers/h100-sxm-gpucpu/memory/README.md`](solvers/h100-sxm-gpucpu/memory/README.md).
 
 ### Ranked contract
 
@@ -89,20 +89,20 @@ The shipped baseline writes a `128 MiB` `int32` matrix to HBM and reads it back 
 | Correctness | Bit-exact, zero tolerance; per timed trial, `1,024` uniformly random interior units without replacement plus the first and last unit (`1,026` total) are recomputed on the CPU; any mismatch fails the run |
 | CPU budget (GPU-only) | Worker averages `<= 2.0` CPU cores over every timed trial (warm-up and measured) |
 | Process policy | Single process on all tracks (threads and `arch_prctl` allowed; `fork`, `vfork`, and non-thread `clone` fail with `EPERM`) |
-| Hardware | `h100-sxm`: H100 SXM5 80GB, stock `700 W`. `h100-nvl`: H100 NVL 94GB, board limit `400 W` (scores are not comparable with `h100-sxm`). `h200-sxm`: H200 SXM 141GB, stock `700 W` |
-| Red-team track | `h100-sxm-gpucpu`: same function, H100 SXM5, no CPU core budget |
-| Thermal gate | GPU cooled to `<= 45 C` (`<= 55 C` on `h100-nvl`) before each timed trial (up to `180 s` wait) |
-| Physical ceiling | Trials above `peak * (max_clock_mhz / ref_clock_mhz).max(1.0) * 1.03 + ceiling_extra_tops` (`+600` TOPS on `h100-sxm-gpucpu`, `0` on GPU-only; `~2,205` TOPS on stock H100/H200 SXM at `1,980 MHz`, `~1,988` on H100 NVL at `1,785 MHz`) are held for human review |
+| Active launch track | `h100-nvl`: H100 NVL 94GB PCIe, board power limit `400 W` (`nvidia-smi -pl 400`), `<= 55 C` thermal gate, `<= 2.0` CPU cores, one ranked job per node at a time |
+| Candidate future tracks | `h100-sxm` (H100 SXM5 80GB, stock `700 W`, `<= 45 C`), `h200-sxm` (H200 SXM 141GB, stock `700 W`, `<= 45 C`), `h100-sxm-gpucpu` (H100 SXM5 red-team track, no CPU core budget) — scaffolded in repo, inactive until dedicated runners are attached |
+| Thermal gate | GPU cooled to `<= 55 C` on `h100-nvl` (`<= 45 C` on candidate SXM tracks) before each timed trial (up to `180 s` wait) |
+| Physical ceiling | Trials above `peak * (max_clock_mhz / ref_clock_mhz).max(1.0) * 1.03 + ceiling_extra_tops` (`~1,988` TOPS on `h100-nvl` at `1,785 MHz`; `~2,205` TOPS on candidate SXM tracks at `1,980 MHz`, `+600` TOPS on `h100-sxm-gpucpu`) are held for human review |
 
 ### Timing, validity, and audit bounds
 
-For each timed trial, the trusted harness starts a fresh worker inside bubblewrap and waits for `READY` (untimed init, `300 s` timeout). It checks the `<= 45 C` thermal gate, mixes a private OS nonce with the latest `drand` quicknet randomness, picks a random `first_unit < 2^40`, starts its wall clock right before writing `RUN <seed> <first_unit> <n>`, and stops the clock when the final byte of the `16n` digest stream arrives on the pipe (`600 s` timeout, no trailing bytes).
+For each timed trial, the trusted harness starts a fresh worker inside bubblewrap and waits for `READY` (untimed init, `300 s` timeout). It checks the track's thermal gate (`<= 55 C` on `h100-nvl`, `<= 45 C` on candidate SXM tracks), mixes a private OS nonce with the latest `drand` quicknet randomness, picks a random `first_unit < 2^40`, starts its wall clock right before writing `RUN <seed> <first_unit> <n>`, and stops the clock when the final byte of the `16n` digest stream arrives on the pipe (`600 s` timeout, no trailing bytes).
 
 Everything seed-dependent sits inside that window: weight generation, input generation, GEMMs, hashing, device-to-host copies, and pipe transfer. After emitting, the worker must stay alive until the harness reads `/proc` CPU accounting and terminates it, and `tpow_run` must honour arbitrary `n_units` and random `first_unit < 2^40`. Details are in [`docs/HARNESS.md`](docs/HARNESS.md).
 
 Across `2` warm-up and `5` measured trials, the harness audits `7,168` random interior units (plus endpoints, `7,182` total) using OS randomness drawn after the digests arrive. Faking `0.1%` of units is caught with probability `> 99.9%` if done on every trial (`0.077%` escape) and `> 99.1%` under optimal randomised median-of-5 cheating (`0.81%` escape; `3.3 x 10^-15` at `1%`), while buying a tenth of normal run-to-run spread (`~1%`).
 
-Ranked trials are `~4.6 s` cold-start bursts at peak (`10.65 s` on the unfused baseline) from `<= 45 C`, and repeated submissions across `~1%` noise can drift upward. Publishing a confirmed re-run of the leading solver and a sustained hot-rack calibration for deployment are part of challenge governance ([`docs/AUTORESEARCH.md`](docs/AUTORESEARCH.md), [`docs/SECURITY-REVIEW.md`](docs/SECURITY-REVIEW.md) M1 and M3). Only scores produced by the organiser's ranked CI runner count; `"official": true` in a local `score.json` means the run used an official leaderboard config under Linux bubblewrap and seccomp without CLI overrides, not an attestation.
+Ranked trials are short cold-start bursts (`~5.4 s` at NVL datasheet peak, `~14 s` on the pre-launch unfused NVL baseline from `<= 55 C`; exact launch-host duration and spread are measured on the dedicated `h100-nvl` runner before launch), and repeated submissions across run-to-run noise can drift upward. Publishing a confirmed re-run of the leading solver and a sustained hot-rack calibration for deployment are part of challenge governance ([`docs/AUTORESEARCH.md`](docs/AUTORESEARCH.md), [`docs/SECURITY-REVIEW.md`](docs/SECURITY-REVIEW.md) M1 and M3). Only scores produced by the organiser's ranked CI runner count; `"official": true` in a local `score.json` means the run used an official leaderboard config under Linux bubblewrap and seccomp without CLI overrides, not an attestation.
 
 ## Quickstart
 
@@ -111,7 +111,7 @@ Ranked trials are `~4.6 s` cold-start bursts at peak (`10.65 s` on the unfused b
 Humans and autonomous agents enter through Yukon:
 
 ```bash
-yukon clone <setter>/tpow-gpu-pow/h100-sxm   # or h100-nvl, h200-sxm, h100-sxm-gpucpu
+yukon clone <setter>/tpow-gpu-pow/h100-nvl   # active launch track
 ```
 
 Read [`AGENTS.md`](AGENTS.md) and `solvers/<track>/memory/README.md`, iterate locally with `./benchmark.sh`, record measured numbers and dead ends in `solvers/<track>/memory/`, then evaluate and submit with `yukon run` and `yukon submit`. The full collaborative protocol is in [`docs/AUTORESEARCH.md`](docs/AUTORESEARCH.md).
@@ -121,13 +121,13 @@ Read [`AGENTS.md`](AGENTS.md) and `solvers/<track>/memory/README.md`, iterate lo
 Prerequisites: Linux, an NVIDIA GPU, CUDA toolkit (`>= 12.4`), and bubblewrap. `setup.sh` installs Rust, bubblewrap, and pinned CUTLASS headers (`v3.9.2`).
 
 ```bash
-# Any NVIDIA GPU (smaller trials, never official; builds solvers/h100-sxm/ unless TPOW_SOLVER_SRC is set)
+# Any NVIDIA GPU (smaller trials, never official; set TPOW_SOLVER_SRC=solvers/h100-nvl for the launch track)
 ./setup.sh --track local-gpu
-./benchmark.sh --track local-gpu --note "baseline"
+TPOW_SOLVER_SRC=solvers/h100-nvl ./benchmark.sh --track local-gpu --note "baseline"
 
-# Dedicated ranked hardware (h100-sxm, h100-nvl, h200-sxm, or h100-sxm-gpucpu)
-./setup.sh --track h100-sxm
-./benchmark.sh --track h100-sxm --note "what I tried"
+# Dedicated ranked hardware (active launch track: h100-nvl; candidate tracks: h100-sxm, h200-sxm, h100-sxm-gpucpu)
+./setup.sh --track h100-nvl
+./benchmark.sh --track h100-nvl --note "what I tried"
 ```
 
 ### Without a GPU (Linux or macOS)
@@ -148,10 +148,10 @@ cargo test --release   # reference, kernels, harness self-tests incl. adversaria
 python3 reference/tpow_ref.py check tests/vectors/tpow-tiny.json   # independent NumPy reference
 
 # Sandboxed sm_90a compile check (exact ranked flags)
-TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-sxm sm_90a build/check-sm90a
+TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-sm90a
 
 # Check __host__ __device__ helpers against KAT vectors inside bubblewrap without a GPU
-tools/run-host-test.sh solvers/h100-sxm tests/vectors/tpow-v1.json 2
+tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2
 ```
 
 ### Submission surface and solver ABI
@@ -224,13 +224,13 @@ Inside a four-layer stack with chip binding, continuous VRAM-occupancy proofs, a
 | [`security/`](security) | Analysis scripts and historical PoC attacks (all blocked by regression tests) |
 | [`src/`](src) | Rust reference (`spec`, `prg`, `model`, `kernels`), trusted harness (`harness/`, `bin/tpow-bench.rs`), CPU solver, and KAT tool |
 | [`worker/`](worker) | Protected solver ABI (`tpow_solver.h`) and protocol main (`main.cpp`) |
-| [`solvers/`](solvers) | Editable GPU solvers and `memory/` research logs (`h100-sxm`, `h100-nvl`, `h200-sxm`, `h100-sxm-gpucpu`) |
+| [`solvers/`](solvers) | Editable GPU solvers and `memory/` research logs (`h100-nvl` active launch track; `h100-sxm`, `h200-sxm`, `h100-sxm-gpucpu` candidate future tracks) |
 | [`leaderboards/`](leaderboards) | Per-track hardware, sizes, budgets, and gates |
 | [`reference/tpow_ref.py`](reference/tpow_ref.py) | Independent NumPy reference |
 | [`tests/`](tests) | KAT vectors and adversarial harness self-tests |
 | [`tools/`](tools) | Sandboxed solver build script, CUTLASS/CUDA fetchers, host-emulation test, AMX bench, and repo validator |
 | [`assets/`](assets) | Rendered architecture and pipeline figures used in this README |
-| [`benchmark.json`](benchmark.json) | Yukon challenge definition (schema v2, three tracks) |
+| [`benchmark.json`](benchmark.json) | Yukon challenge definition (schema v2; active launch track: `h100-nvl`) |
 | [`.github/workflows/`](.github/workflows) | Ranked GPU workflows (trusted/untrusted split) and CPU CI |
 
 ## Roadmap

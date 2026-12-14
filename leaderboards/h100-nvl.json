@@ -1,6 +1,6 @@
 {
   "name": "h100-nvl",
-  "description": "TPoW-v1 on one NVIDIA H100 NVL 94GB (PCIe card, board power limit at its 400 W maximum, stock clocks). GPU-only: the worker may average at most 2 CPU cores during the timed window. Score: median verified effective INT8 TOPS over 5 measured trials of 2^22 units. Scores are not comparable with h100-sxm (700 W).",
+  "description": "Active launch track: TPoW-v1 on one NVIDIA H100 NVL 94GB (PCIe card, board power limit at its 400 W maximum, 55 C thermal gate, stock clocks). GPU-only: the worker may average at most 2 CPU cores during the timed window. Score: median verified effective INT8 TOPS over 5 measured trials of 2^22 units. Scores are not comparable with H100 SXM (700 W).",
   "function": "tpow-v1",
   "gpu": {
     "name_must_contain": [
