@@ -45,7 +45,7 @@ namespace {
 using tpow::SeedWords;
 
 constexpr int kBatchUnits = 512;           // units per GPU batch
-constexpr size_t kWorkspaceBytes = 64u << 20;
+constexpr size_t kWorkspaceBytes = 32u << 20;
 
 // ── kernels ──────────────────────────────────────────────────────────────────
 
