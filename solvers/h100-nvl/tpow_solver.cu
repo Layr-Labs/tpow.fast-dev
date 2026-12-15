@@ -1,9 +1,10 @@
-// TPoW-v1 H100 NVL solver — Iteration 1:
-//   * cudaDeviceScheduleBlockingSync (eliminates 1-core host spin-wait)
-//   * Macro-batching (kBatchUnits = 2048 -> 32,768 rows) for 4x L2 weight reuse per layer
-//   * L2 persisting cache window for 16 MiB hidden weights on H100 NVL's 60 MiB L2
-//   * Untimed tpow_init cuBLASLt top-64 heuristic autotuning per distinct layer shape
-//   * 16-element vectorized requant_kernel (4x int4 loads -> 1x uint4 store)
+// TPoW-v1 H100 NVL solver — Iteration 2:
+//   * Custom PTX mma.sync.aligned.m16n8k32 fused Embed (4096x64) + q(c, b) kernel:
+//     eliminates 1 GiB/batch of int32 C HBM write+read traffic on layer 0 (-88.7% embed HBM).
+//   * Fast word-aligned 9-block SHA-256 unit_digest_512 (zero byte-loop) with uint4 output store.
+//   * Async D2H copy stream + multi-stream weight/bias PRG overlap.
+//   * Preserves Iteration 1: kBatchUnits=2048, L2 persisting weight window, cuBLASLt autotuning,
+//     16-wide vectorized requant16_kernel, BlockingSync.
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 
@@ -39,12 +40,11 @@ namespace {
 
 using tpow::SeedWords;
 
-constexpr int kBatchUnits = 2048;          // 32,768 rows per batch (exact divisor of 2^22)
+constexpr int kBatchUnits = 2048;          // 32,768 rows per batch
 constexpr size_t kWorkspaceBytes = 128u << 20;
 
 // ── kernels ──────────────────────────────────────────────────────────────────
 
-// out[0 .. n_bytes) = PRG stream bytes starting at block `first_block`.
 __global__ void prg_fill_kernel(SeedWords seed, uint32_t stream, uint64_t first_block,
                                 uint64_t n_bytes, uint8_t* __restrict__ out) {
     uint64_t blk = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x;
@@ -64,6 +64,130 @@ __global__ void prg_fill_kernel(SeedWords seed, uint32_t stream, uint64_t first_
     }
 }
 
+__device__ __forceinline__ void mma_m16n8k32_s8(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    int32_t c0, int32_t c1, int32_t c2, int32_t c3) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "r"(c0), "r"(c1), "r"(c2), "r"(c3));
+}
+
+// Fused Embed (out x 64) + q(c, b) kernel using Tensor Core mma.m16n8k32.
+// Computes 64 rows x 128 output channels per CTA (8 warps = 256 threads).
+// Eliminates int32 C HBM write/read completely.
+__global__ void fused_embed_k64_kernel(
+    const int8_t* __restrict__ x0,      // [rows, 64] row-major
+    const int8_t* __restrict__ w0,      // [out, 64] row-major
+    const uint32_t* __restrict__ b0,    // [out]
+    int8_t* __restrict__ y,             // [rows, out] row-major
+    int rows, int out_dim) {
+
+    const int tile_n = blockIdx.x * 128;
+    const int tile_m = blockIdx.y * 64;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // Padded strides (17 uint32s = 68B) eliminate shared memory bank conflicts.
+    __shared__ uint32_t sx[64][17];
+    __shared__ uint32_t sw[128][17];
+    __shared__ uint32_t sb[128];
+    __shared__ int8_t sout[64][128];
+
+    // Load X tile: 64 rows x 64 bytes = 256 uint4s (1 uint4 per thread).
+    {
+        int r = tid >> 2;
+        int c4 = tid & 3;  // uint4 index in 0..3 (16 bytes each)
+        uint4 v = reinterpret_cast<const uint4*>(x0 + size_t(tile_m + r) * 64)[c4];
+        sx[r][c4 * 4 + 0] = v.x;
+        sx[r][c4 * 4 + 1] = v.y;
+        sx[r][c4 * 4 + 2] = v.z;
+        sx[r][c4 * 4 + 3] = v.w;
+    }
+
+    // Load W tile: 128 cols x 64 bytes = 512 uint4s (2 uint4s per thread).
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        int idx = tid + it * 256;
+        int n = idx >> 2;
+        int c4 = idx & 3;
+        uint4 v = reinterpret_cast<const uint4*>(w0 + size_t(tile_n + n) * 64)[c4];
+        sw[n][c4 * 4 + 0] = v.x;
+        sw[n][c4 * 4 + 1] = v.y;
+        sw[n][c4 * 4 + 2] = v.z;
+        sw[n][c4 * 4 + 3] = v.w;
+    }
+
+    // Load bias tile: 128 uint32s.
+    if (tid < 128) {
+        sb[tid] = b0[tile_n + tid];
+    }
+
+    __syncthreads();
+
+    // 4 warps along M (16 rows each) x 2 warps along N (64 cols each = 8 x n8).
+    const int wm = (warp >> 1) * 16;
+    const int wn = (warp & 1) * 64;
+    const int gid = lane >> 2;
+    const int tidg = lane & 3;
+
+    // Load this warp's 16x64 X fragment into registers ONCE (2 K-steps of k32).
+    const uint32_t a0_k0 = sx[wm + gid][tidg];
+    const uint32_t a1_k0 = sx[wm + gid + 8][tidg];
+    const uint32_t a2_k0 = sx[wm + gid][tidg + 4];
+    const uint32_t a3_k0 = sx[wm + gid + 8][tidg + 4];
+
+    const uint32_t a0_k1 = sx[wm + gid][tidg + 8];
+    const uint32_t a1_k1 = sx[wm + gid + 8][tidg + 8];
+    const uint32_t a2_k1 = sx[wm + gid][tidg + 12];
+    const uint32_t a3_k1 = sx[wm + gid + 8][tidg + 12];
+
+    const int r0 = wm + gid;
+    const int r1 = wm + gid + 8;
+
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const int n_base = wn + nt * 8;
+        const int n_b = n_base + gid;
+
+        const uint32_t b0_k0 = sw[n_b][tidg];
+        const uint32_t b1_k0 = sw[n_b][tidg + 4];
+        const uint32_t b0_k1 = sw[n_b][tidg + 8];
+        const uint32_t b1_k1 = sw[n_b][tidg + 12];
+
+        int32_t d0, d1, d2, d3;
+        mma_m16n8k32_s8(d0, d1, d2, d3, a0_k0, a1_k0, a2_k0, a3_k0, b0_k0, b1_k0, 0, 0, 0, 0);
+        mma_m16n8k32_s8(d0, d1, d2, d3, a0_k1, a1_k1, a2_k1, a3_k1, b0_k1, b1_k1, d0, d1, d2, d3);
+
+        const int c0 = n_base + tidg * 2;
+        const uint32_t bias0 = sb[c0];
+        const uint32_t bias1 = sb[c0 + 1];
+
+        sout[r0][c0]     = tpow::q(d0, bias0);
+        sout[r0][c0 + 1] = tpow::q(d1, bias1);
+        sout[r1][c0]     = tpow::q(d2, bias0);
+        sout[r1][c0 + 1] = tpow::q(d3, bias1);
+    }
+
+    __syncthreads();
+
+    // Coalesced 16-byte global stores: 64 rows x 128 bytes = 512 uint4s (2 per thread).
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        int idx = tid + it * 256;
+        int r = idx >> 3;      // 0..63
+        int c16 = idx & 7;     // 0..7 (16-byte chunks)
+        uint4 v = reinterpret_cast<const uint4*>(sout[r])[c16];
+        reinterpret_cast<uint4*>(y + size_t(tile_m + r) * out_dim + tile_n)[c16] = v;
+    }
+}
+
 __device__ __forceinline__ uint32_t pack4_q(int4 v, uint4 b) {
     uint32_t q0 = (uint32_t(v.x) + b.x) * tpow::Q_MUL;
     uint32_t q1 = (uint32_t(v.y) + b.y) * tpow::Q_MUL;
@@ -72,7 +196,6 @@ __device__ __forceinline__ uint32_t pack4_q(int4 v, uint4 b) {
     return (q0 >> 24) | ((q1 >> 16) & 0x0000FF00u) | ((q2 >> 8) & 0x00FF0000u) | (q3 & 0xFF000000u);
 }
 
-// y[r][j] = q(c[r][j], bias[j]); 16 elements per thread (out % 16 == 0).
 __global__ void requant16_kernel(const int32_t* __restrict__ c, const uint32_t* __restrict__ bias,
                                  int8_t* __restrict__ y, uint64_t n16, uint32_t out_div16) {
     uint64_t i = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x;
@@ -98,10 +221,18 @@ __global__ void requant16_kernel(const int32_t* __restrict__ c, const uint32_t* 
 
 struct SeedBytes { uint8_t b[32]; };
 
-// One thread per unit: digest over the unit's m*h head-output bytes.
-__global__ void digest_kernel(SeedBytes seed, uint64_t first_unit, uint32_t n_units,
-                              const int8_t* __restrict__ y, uint32_t unit_bytes,
-                              uint8_t* __restrict__ out) {
+__global__ void digest_v1_kernel(SeedWords sw, uint64_t first_unit, uint32_t n_units,
+                                 const int8_t* __restrict__ y, uint8_t* __restrict__ out) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_units) return;
+    uint8_t d[16];
+    tpow::unit_digest_512(sw, first_unit + i, reinterpret_cast<const uint32_t*>(y + uint64_t(i) * 512), d);
+    reinterpret_cast<uint4*>(out)[i] = *reinterpret_cast<const uint4*>(d);
+}
+
+__global__ void digest_generic_kernel(SeedBytes seed, uint64_t first_unit, uint32_t n_units,
+                                      const int8_t* __restrict__ y, uint32_t unit_bytes,
+                                      uint8_t* __restrict__ out) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_units) return;
     tpow::unit_digest(seed.b, first_unit + i, y + uint64_t(i) * unit_bytes, unit_bytes, out + 16ull * i);
@@ -120,17 +251,22 @@ struct LayerDev {
 
 struct State {
     tpow_params_t p{};
-    int rows = 0;  // rows per batch
+    int rows = 0;
+    bool use_fused_embed = false;
+    bool use_fast_digest = false;
     cudaStream_t stream = nullptr;
+    cudaStream_t aux_stream = nullptr;
     cublasLtHandle_t lt = nullptr;
     void* workspace = nullptr;
     std::vector<LayerDev> layers;
     int8_t* x0 = nullptr;
     int8_t* act[2] = {nullptr, nullptr};
     int32_t* c = nullptr;
-    uint8_t* dig = nullptr;
+    uint8_t* dig[2] = {nullptr, nullptr};
     uint8_t* hdig[2] = {nullptr, nullptr};
+    cudaEvent_t dig_ready[2] = {nullptr, nullptr};
     cudaEvent_t done[2] = {nullptr, nullptr};
+    cudaEvent_t w_ready[8] = {nullptr};
     bool has_l2_persist = false;
 } S;
 
@@ -174,7 +310,6 @@ int autotune_layer_gemm(LayerDev& L, const int8_t* sample_in) {
 
     for (int i = 0; i < n_eval; ++i) {
         if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
-        // 1 warmup call
         cublasStatus_t st = cublasLtMatmul(S.lt, L.op, &alpha, L.w, L.la, sample_in, L.lb, &beta,
                                            S.c, L.lc, S.c, L.lc, &res[i].algo,
                                            S.workspace, kWorkspaceBytes, S.stream);
@@ -225,31 +360,49 @@ int gemm(const LayerDev& L, const int8_t* x) {
     return 0;
 }
 
-int prg_fill(const SeedWords& sw, uint32_t stream, uint64_t first_block, uint64_t n_bytes, void* out) {
+int prg_fill(const SeedWords& sw, uint32_t stream_id, uint64_t first_block, uint64_t n_bytes,
+             void* out, cudaStream_t st) {
     uint64_t blocks = (n_bytes + 31) / 32;
     unsigned grid = unsigned((blocks + 255) / 256);
-    prg_fill_kernel<<<grid, 256, 0, S.stream>>>(sw, stream, first_block, n_bytes, static_cast<uint8_t*>(out));
+    prg_fill_kernel<<<grid, 256, 0, st>>>(sw, stream_id, first_block, n_bytes, static_cast<uint8_t*>(out));
     CK(cudaGetLastError());
     return 0;
 }
 
-int compute_batch(const SeedWords& sw, const SeedBytes& sb, uint64_t first_unit) {
+int compute_batch(const SeedWords& sw, const SeedBytes& sb, uint64_t first_unit, int slot, bool wait_weights) {
     const tpow_params_t& p = S.p;
     const uint64_t first_row = first_unit * p.m;
-    if (prg_fill(sw, tpow::STREAM_X, first_row * (p.e / 32), uint64_t(S.rows) * p.e, S.x0)) return -1;
+    if (prg_fill(sw, tpow::STREAM_X, first_row * (p.e / 32), uint64_t(S.rows) * p.e, S.x0, S.stream)) return -1;
+
     const int8_t* in = S.x0;
     int cur = 0;
+
     for (size_t l = 0; l < S.layers.size(); ++l) {
+        if (wait_weights && l < 8 && S.w_ready[l]) {
+            CK(cudaStreamWaitEvent(S.stream, S.w_ready[l], 0));
+        }
         const LayerDev& L = S.layers[l];
-        if (gemm(L, in)) return -1;
-        uint64_t n16 = uint64_t(S.rows) * L.out / 16;
-        requant16_kernel<<<unsigned((n16 + 255) / 256), 256, 0, S.stream>>>(
-            S.c, L.b, S.act[cur], n16, uint32_t(L.out / 16));
-        CK(cudaGetLastError());
+        if (l == 0 && S.use_fused_embed) {
+            dim3 grid(unsigned(L.out / 128), unsigned(S.rows / 64));
+            fused_embed_k64_kernel<<<grid, 256, 0, S.stream>>>(in, L.w, L.b, S.act[cur], S.rows, L.out);
+            CK(cudaGetLastError());
+        } else {
+            if (gemm(L, in)) return -1;
+            uint64_t n16 = uint64_t(S.rows) * L.out / 16;
+            requant16_kernel<<<unsigned((n16 + 255) / 256), 256, 0, S.stream>>>(
+                S.c, L.b, S.act[cur], n16, uint32_t(L.out / 16));
+            CK(cudaGetLastError());
+        }
         in = S.act[cur];
         cur ^= 1;
     }
-    digest_kernel<<<(kBatchUnits + 127) / 128, 128, 0, S.stream>>>(sb, first_unit, kBatchUnits, in, p.m * p.h, S.dig);
+
+    if (S.use_fast_digest) {
+        digest_v1_kernel<<<(kBatchUnits + 127) / 128, 128, 0, S.stream>>>(sw, first_unit, kBatchUnits, in, S.dig[slot]);
+    } else {
+        digest_generic_kernel<<<(kBatchUnits + 127) / 128, 128, 0, S.stream>>>(
+            sb, first_unit, kBatchUnits, in, p.m * p.h, S.dig[slot]);
+    }
     CK(cudaGetLastError());
     return 0;
 }
@@ -261,6 +414,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     const tpow_params_t& p = S.p;
     if (p.e % 32 || p.d % 64 || p.h % 16) return -1;
     S.rows = kBatchUnits * int(p.m);
+    S.use_fused_embed = (p.e == 64 && (p.d % 128 == 0) && (S.rows % 64 == 0));
+    S.use_fast_digest = (p.m * p.h == 512);
+
     cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
     CK(cudaSetDevice(0));
 
@@ -274,6 +430,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     }
 
     CK(cudaStreamCreateWithFlags(&S.stream, cudaStreamNonBlocking));
+    CK(cudaStreamCreateWithFlags(&S.aux_stream, cudaStreamNonBlocking));
     CKB(cublasLtCreate(&S.lt));
     CK(cudaMalloc(&S.workspace, kWorkspaceBytes));
 
@@ -286,33 +443,37 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         CK(cudaMalloc(&L.w, size_t(L.out) * L.in));
         CK(cudaMalloc(&L.b, size_t(L.out) * 4));
         if (setup_layer_gemm_layout(L, S.rows)) return -1;
+        if (l < 8) {
+            CK(cudaEventCreateWithFlags(&S.w_ready[l], cudaEventDisableTiming));
+        }
     }
     CK(cudaMalloc(&S.x0, size_t(S.rows) * p.e));
     CK(cudaMalloc(&S.act[0], size_t(S.rows) * p.d));
     CK(cudaMalloc(&S.act[1], size_t(S.rows) * p.d));
     CK(cudaMalloc(&S.c, size_t(S.rows) * p.d * 4));
-    CK(cudaMalloc(&S.dig, size_t(kBatchUnits) * 16));
     for (int i = 0; i < 2; ++i) {
+        CK(cudaMalloc(&S.dig[i], size_t(kBatchUnits) * 16));
         CK(cudaMallocHost(&S.hdig[i], size_t(kBatchUnits) * 16));
+        CK(cudaEventCreateWithFlags(&S.dig_ready[i], cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&S.done[i], cudaEventDisableTiming | cudaEventBlockingSync));
     }
 
-    // Fill realistic random weights/inputs before autotuning (power & cache realistic).
     uint8_t warm[32] = {0};
     SeedWords sw = tpow::seed_words(warm);
     SeedBytes sb;
     std::memcpy(sb.b, warm, 32);
     for (int l = 0; l < nl; ++l) {
         LayerDev& L = S.layers[l];
-        if (prg_fill(sw, tpow::stream_w(l), 0, uint64_t(L.out) * L.in, L.w)) return -1;
-        if (prg_fill(sw, tpow::stream_b(l), 0, uint64_t(L.out) * 4, L.b)) return -1;
+        if (prg_fill(sw, tpow::stream_w(l), 0, uint64_t(L.out) * L.in, L.w, S.stream)) return -1;
+        if (prg_fill(sw, tpow::stream_b(l), 0, uint64_t(L.out) * 4, L.b, S.stream)) return -1;
     }
-    if (prg_fill(sw, tpow::STREAM_X, 0, uint64_t(S.rows) * p.e, S.x0)) return -1;
-    if (prg_fill(sw, tpow::STREAM_X, 1000000ull, uint64_t(S.rows) * p.d, S.act[0])) return -1;
+    if (prg_fill(sw, tpow::STREAM_X, 0, uint64_t(S.rows) * p.e, S.x0, S.stream)) return -1;
+    if (prg_fill(sw, tpow::STREAM_X, 1000000ull, uint64_t(S.rows) * p.d, S.act[0], S.stream)) return -1;
     CK(cudaStreamSynchronize(S.stream));
 
-    // Autotune distinct layer shapes (embed, hidden, head) once in untimed init.
-    if (autotune_layer_gemm(S.layers[0], S.x0)) return -1;
+    if (!S.use_fused_embed) {
+        if (autotune_layer_gemm(S.layers[0], S.x0)) return -1;
+    }
     if (nl > 2) {
         if (autotune_layer_gemm(S.layers[1], S.act[0])) return -1;
         for (int l = 2; l < nl - 1; ++l) {
@@ -321,8 +482,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     }
     if (autotune_layer_gemm(S.layers[nl - 1], S.act[0])) return -1;
 
-    // Warm-up full pipeline
-    if (compute_batch(sw, sb, 0)) return -1;
+    if (compute_batch(sw, sb, 0, 0, false)) return -1;
     CK(cudaStreamSynchronize(S.stream));
     return 0;
 }
@@ -332,24 +492,35 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     SeedWords sw = tpow::seed_words(seed);
     SeedBytes sb;
     std::memcpy(sb.b, seed, 32);
+
+    // Generate weights & biases on aux_stream so batch 0 layer 0 starts as soon as W_0 is ready.
     for (size_t l = 0; l < S.layers.size(); ++l) {
         LayerDev& L = S.layers[l];
-        if (prg_fill(sw, tpow::stream_w(uint32_t(l)), 0, uint64_t(L.out) * L.in, L.w)) return -1;
-        if (prg_fill(sw, tpow::stream_b(uint32_t(l)), 0, uint64_t(L.out) * 4, L.b)) return -1;
+        if (prg_fill(sw, tpow::stream_w(uint32_t(l)), 0, uint64_t(L.out) * L.in, L.w, S.aux_stream)) return -1;
+        if (prg_fill(sw, tpow::stream_b(uint32_t(l)), 0, uint64_t(L.out) * 4, L.b, S.aux_stream)) return -1;
+        if (l < 8 && S.w_ready[l]) {
+            CK(cudaEventRecord(S.w_ready[l], S.aux_stream));
+        }
     }
+
     const uint64_t n_batches = (n_units + kBatchUnits - 1) / kBatchUnits;
     for (uint64_t b = 0; b <= n_batches; ++b) {
         if (b < n_batches) {
-            if (compute_batch(sw, sb, first_unit + b * kBatchUnits)) return -1;
-            CK(cudaMemcpyAsync(S.hdig[b & 1], S.dig, size_t(kBatchUnits) * 16, cudaMemcpyDeviceToHost, S.stream));
-            CK(cudaEventRecord(S.done[b & 1], S.stream));
+            int slot = int(b & 1);
+            if (compute_batch(sw, sb, first_unit + b * kBatchUnits, slot, b == 0)) return -1;
+            CK(cudaEventRecord(S.dig_ready[slot], S.stream));
+            CK(cudaStreamWaitEvent(S.aux_stream, S.dig_ready[slot], 0));
+            CK(cudaMemcpyAsync(S.hdig[slot], S.dig[slot], size_t(kBatchUnits) * 16,
+                               cudaMemcpyDeviceToHost, S.aux_stream));
+            CK(cudaEventRecord(S.done[slot], S.aux_stream));
         }
         if (b > 0) {
             const uint64_t pb = b - 1;
-            CK(cudaEventSynchronize(S.done[pb & 1]));
+            int pslot = int(pb & 1);
+            CK(cudaEventSynchronize(S.done[pslot]));
             uint64_t k = n_units - pb * kBatchUnits;
             if (k > kBatchUnits) k = kBatchUnits;
-            if (emit(emit_ctx, S.hdig[pb & 1], k) != 0) return -1;
+            if (emit(emit_ctx, S.hdig[pslot], k) != 0) return -1;
         }
     }
     return 0;

@@ -156,8 +156,58 @@ struct Sha256 {
     }
 };
 
+// Fast word-aligned SHA-256 unit digest for standard tpow-v1 (y_bytes == 512, 4-byte aligned).
+// Message = "tpow/v1D"(8) || seed(32) || le64(unit)(8) || y(512) = 560 bytes -> exactly 9 blocks.
+TPOW_HD void unit_digest_512(const SeedWords& sw, uint64_t unit, const uint32_t* y32, uint8_t out[16]) {
+    uint32_t st[8];
+    sha256_iv(st);
+    uint32_t m[16];
+    m[0] = 0x74706f77u;  // "tpow"
+    m[1] = 0x2f763144u;  // "/v1D"
+TPOW_UNROLL
+    for (int i = 0; i < 8; ++i) m[2 + i] = sw.w[i];
+    m[10] = bswap32(static_cast<uint32_t>(unit));
+    m[11] = bswap32(static_cast<uint32_t>(unit >> 32));
+    m[12] = bswap32(y32[0]);
+    m[13] = bswap32(y32[1]);
+    m[14] = bswap32(y32[2]);
+    m[15] = bswap32(y32[3]);
+    sha256_compress(st, m);
+
+    for (int blk = 0; blk < 7; ++blk) {
+        const uint32_t* p = y32 + 4 + blk * 16;
+TPOW_UNROLL
+        for (int i = 0; i < 16; ++i) m[i] = bswap32(p[i]);
+        sha256_compress(st, m);
+    }
+
+    const uint32_t* tail = y32 + 116;
+TPOW_UNROLL
+    for (int i = 0; i < 12; ++i) m[i] = bswap32(tail[i]);
+    m[12] = 0x80000000u;
+    m[13] = 0u;
+    m[14] = 0u;
+    m[15] = 560u * 8u;
+    sha256_compress(st, m);
+
+    for (int i = 0; i < 4; ++i) {
+        out[4 * i]     = uint8_t(st[i] >> 24);
+        out[4 * i + 1] = uint8_t(st[i] >> 16);
+        out[4 * i + 2] = uint8_t(st[i] >> 8);
+        out[4 * i + 3] = uint8_t(st[i]);
+    }
+}
+
 // D_u = SHA-256("tpow/v1D" || seed || le64(u) || y_rows)[0..16]
 TPOW_HD void unit_digest(const uint8_t seed[32], uint64_t unit, const int8_t* y, uint32_t y_bytes, uint8_t out[16]) {
+    if (y_bytes == 512u && (reinterpret_cast<uintptr_t>(y) & 3u) == 0u) {
+        SeedWords sw;
+        for (int i = 0; i < 8; ++i)
+            sw.w[i] = (uint32_t(seed[4 * i]) << 24) | (uint32_t(seed[4 * i + 1]) << 16) |
+                      (uint32_t(seed[4 * i + 2]) << 8) | uint32_t(seed[4 * i + 3]);
+        unit_digest_512(sw, unit, reinterpret_cast<const uint32_t*>(y), out);
+        return;
+    }
     Sha256 h;
     h.init();
     const uint8_t prefix[8] = {'t', 'p', 'o', 'w', '/', 'v', '1', 'D'};
