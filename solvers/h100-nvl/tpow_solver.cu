@@ -1,10 +1,11 @@
-// TPoW-v1 H100 NVL solver — Iteration 2:
-//   * Custom PTX mma.sync.aligned.m16n8k32 fused Embed (4096x64) + q(c, b) kernel:
-//     eliminates 1 GiB/batch of int32 C HBM write+read traffic on layer 0 (-88.7% embed HBM).
-//   * Fast word-aligned 9-block SHA-256 unit_digest_512 (zero byte-loop) with uint4 output store.
-//   * Async D2H copy stream + multi-stream weight/bias PRG overlap.
-//   * Preserves Iteration 1: kBatchUnits=2048, L2 persisting weight window, cuBLASLt autotuning,
-//     16-wide vectorized requant16_kernel, BlockingSync.
+// TPoW-v1 H100 NVL solver — Iteration 3:
+//   * CUTLASS 3.9.2 Hopper (sm_90a) TMA + wgmma INT8 GEMM with fused q(c, b) EVT epilogue
+//     for all 4 hidden 4096x4096 layers (KernelTmaWarpSpecializedCooperative, 128x128x128 tile,
+//     1x1x1 cluster, StageCountAutoCarveout, zero-SMEM Sm90ColBroadcast bias, ElementC=void).
+//     Eliminates 4 GiB/batch of int32 C HBM write-back and reload traffic (-76%+ HBM traffic)!
+//   * Custom PTX mma.m16n8k32 fused Embed (4096x64) + q(c, b) kernel (eliminates 1 GiB/batch on L0).
+//   * Word-aligned 9-block SHA-256 unit_digest_512 + aux_stream overlap for weight PRG & D2H.
+//   * Macro-batch kBatchUnits=2048 (32,768 rows), L2 persisting weight window, BlockingSync.
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 
@@ -15,6 +16,7 @@
 
 #include "tpow_solver.h"
 #include "tpow_device.cuh"
+#include "tpow_cutlass_gemm.cuh"
 
 #define CK(call)                                                                       \
     do {                                                                               \
@@ -42,6 +44,14 @@ using tpow::SeedWords;
 
 constexpr int kBatchUnits = 2048;          // 32,768 rows per batch
 constexpr size_t kWorkspaceBytes = 128u << 20;
+
+using HiddenGemm = tpow_cutlass::FusedGemmColMajor<
+    cute::Shape<cute::_128, cute::_128, cute::_128>,
+    cute::Shape<cute::_1, cute::_1, cute::_1>,
+    cutlass::gemm::KernelTmaWarpSpecializedCooperative,
+    cutlass::epilogue::TmaWarpSpecializedCooperative,
+    cutlass::gemm::PersistentScheduler
+>;
 
 // ── kernels ──────────────────────────────────────────────────────────────────
 
@@ -78,14 +88,11 @@ __device__ __forceinline__ void mma_m16n8k32_s8(
           "r"(c0), "r"(c1), "r"(c2), "r"(c3));
 }
 
-// Fused Embed (out x 64) + q(c, b) kernel using Tensor Core mma.m16n8k32.
-// Computes 64 rows x 128 output channels per CTA (8 warps = 256 threads).
-// Eliminates int32 C HBM write/read completely.
 __global__ void fused_embed_k64_kernel(
-    const int8_t* __restrict__ x0,      // [rows, 64] row-major
-    const int8_t* __restrict__ w0,      // [out, 64] row-major
-    const uint32_t* __restrict__ b0,    // [out]
-    int8_t* __restrict__ y,             // [rows, out] row-major
+    const int8_t* __restrict__ x0,
+    const int8_t* __restrict__ w0,
+    const uint32_t* __restrict__ b0,
+    int8_t* __restrict__ y,
     int rows, int out_dim) {
 
     const int tile_n = blockIdx.x * 128;
@@ -94,16 +101,14 @@ __global__ void fused_embed_k64_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    // Padded strides (17 uint32s = 68B) eliminate shared memory bank conflicts.
     __shared__ uint32_t sx[64][17];
     __shared__ uint32_t sw[128][17];
     __shared__ uint32_t sb[128];
     __shared__ int8_t sout[64][128];
 
-    // Load X tile: 64 rows x 64 bytes = 256 uint4s (1 uint4 per thread).
     {
         int r = tid >> 2;
-        int c4 = tid & 3;  // uint4 index in 0..3 (16 bytes each)
+        int c4 = tid & 3;
         uint4 v = reinterpret_cast<const uint4*>(x0 + size_t(tile_m + r) * 64)[c4];
         sx[r][c4 * 4 + 0] = v.x;
         sx[r][c4 * 4 + 1] = v.y;
@@ -111,7 +116,6 @@ __global__ void fused_embed_k64_kernel(
         sx[r][c4 * 4 + 3] = v.w;
     }
 
-    // Load W tile: 128 cols x 64 bytes = 512 uint4s (2 uint4s per thread).
     #pragma unroll
     for (int it = 0; it < 2; ++it) {
         int idx = tid + it * 256;
@@ -124,20 +128,14 @@ __global__ void fused_embed_k64_kernel(
         sw[n][c4 * 4 + 3] = v.w;
     }
 
-    // Load bias tile: 128 uint32s.
-    if (tid < 128) {
-        sb[tid] = b0[tile_n + tid];
-    }
-
+    if (tid < 128) sb[tid] = b0[tile_n + tid];
     __syncthreads();
 
-    // 4 warps along M (16 rows each) x 2 warps along N (64 cols each = 8 x n8).
     const int wm = (warp >> 1) * 16;
     const int wn = (warp & 1) * 64;
     const int gid = lane >> 2;
     const int tidg = lane & 3;
 
-    // Load this warp's 16x64 X fragment into registers ONCE (2 K-steps of k32).
     const uint32_t a0_k0 = sx[wm + gid][tidg];
     const uint32_t a1_k0 = sx[wm + gid + 8][tidg];
     const uint32_t a2_k0 = sx[wm + gid][tidg + 4];
@@ -177,12 +175,11 @@ __global__ void fused_embed_k64_kernel(
 
     __syncthreads();
 
-    // Coalesced 16-byte global stores: 64 rows x 128 bytes = 512 uint4s (2 per thread).
     #pragma unroll
     for (int it = 0; it < 2; ++it) {
         int idx = tid + it * 256;
-        int r = idx >> 3;      // 0..63
-        int c16 = idx & 7;     // 0..7 (16-byte chunks)
+        int r = idx >> 3;
+        int c16 = idx & 7;
         uint4 v = reinterpret_cast<const uint4*>(sout[r])[c16];
         reinterpret_cast<uint4*>(y + size_t(tile_m + r) * out_dim + tile_n)[c16] = v;
     }
@@ -253,11 +250,13 @@ struct State {
     tpow_params_t p{};
     int rows = 0;
     bool use_fused_embed = false;
+    bool use_cutlass_hidden = false;
     bool use_fast_digest = false;
     cudaStream_t stream = nullptr;
     cudaStream_t aux_stream = nullptr;
     cublasLtHandle_t lt = nullptr;
     void* workspace = nullptr;
+    cutlass::KernelHardwareInfo hw_info{};
     std::vector<LayerDev> layers;
     int8_t* x0 = nullptr;
     int8_t* act[2] = {nullptr, nullptr};
@@ -349,7 +348,7 @@ void set_l2_window(const void* ptr, size_t bytes) {
     cudaStreamSetAttribute(S.stream, cudaStreamAttributeAccessPolicyWindow, &attr);
 }
 
-int gemm(const LayerDev& L, const int8_t* x) {
+int gemm_cublas(const LayerDev& L, const int8_t* x) {
     const int32_t alpha = 1, beta = 0;
     size_t w_bytes = size_t(L.out) * size_t(L.in);
     if (w_bytes <= (32u << 20)) {
@@ -372,12 +371,14 @@ int prg_fill(const SeedWords& sw, uint32_t stream_id, uint64_t first_block, uint
 int compute_batch(const SeedWords& sw, const SeedBytes& sb, uint64_t first_unit, int slot, bool wait_weights) {
     const tpow_params_t& p = S.p;
     const uint64_t first_row = first_unit * p.m;
-    if (prg_fill(sw, tpow::STREAM_X, first_row * (p.e / 32), uint64_t(S.rows) * p.e, S.x0, S.stream)) return -1;
+    if (prg_fill(sw, tpow::STREAM_X, first_row * (p.e / 32), uint64_t(S.rows) * p.e, S.x0, S.stream))
+        return -1;
 
     const int8_t* in = S.x0;
     int cur = 0;
+    const size_t nl = S.layers.size();
 
-    for (size_t l = 0; l < S.layers.size(); ++l) {
+    for (size_t l = 0; l < nl; ++l) {
         if (wait_weights && l < 8 && S.w_ready[l]) {
             CK(cudaStreamWaitEvent(S.stream, S.w_ready[l], 0));
         }
@@ -386,8 +387,15 @@ int compute_batch(const SeedWords& sw, const SeedBytes& sb, uint64_t first_unit,
             dim3 grid(unsigned(L.out / 128), unsigned(S.rows / 64));
             fused_embed_k64_kernel<<<grid, 256, 0, S.stream>>>(in, L.w, L.b, S.act[cur], S.rows, L.out);
             CK(cudaGetLastError());
+        } else if (l >= 1 && l + 1 < nl && S.use_cutlass_hidden) {
+            size_t w_bytes = size_t(L.out) * size_t(L.in);
+            if (w_bytes <= (32u << 20)) set_l2_window(L.w, w_bytes);
+            if (HiddenGemm::run(L.out, S.rows, L.in, L.w, in, L.b, S.act[cur],
+                                S.workspace, S.hw_info, S.stream) != 0) {
+                return -1;
+            }
         } else {
-            if (gemm(L, in)) return -1;
+            if (gemm_cublas(L, in)) return -1;
             uint64_t n16 = uint64_t(S.rows) * L.out / 16;
             requant16_kernel<<<unsigned((n16 + 255) / 256), 256, 0, S.stream>>>(
                 S.c, L.b, S.act[cur], n16, uint32_t(L.out / 16));
@@ -415,6 +423,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     if (p.e % 32 || p.d % 64 || p.h % 16) return -1;
     S.rows = kBatchUnits * int(p.m);
     S.use_fused_embed = (p.e == 64 && (p.d % 128 == 0) && (S.rows % 64 == 0));
+    S.use_cutlass_hidden = ((p.d % 128 == 0) && (S.rows % 128 == 0));
     S.use_fast_digest = (p.m * p.h == 512);
 
     cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
@@ -422,6 +431,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
+    S.hw_info.device_id = 0;
+    S.hw_info.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(0);
+
     if (prop.persistingL2CacheMaxSize >= (16 << 20)) {
         size_t persist_sz = prop.persistingL2CacheMaxSize < (32 << 20) ? prop.persistingL2CacheMaxSize : (32 << 20);
         if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persist_sz) == cudaSuccess) {
@@ -450,7 +462,11 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     CK(cudaMalloc(&S.x0, size_t(S.rows) * p.e));
     CK(cudaMalloc(&S.act[0], size_t(S.rows) * p.d));
     CK(cudaMalloc(&S.act[1], size_t(S.rows) * p.d));
-    CK(cudaMalloc(&S.c, size_t(S.rows) * p.d * 4));
+    // When CUTLASS fuses all hidden layers and fused_embed fuses L0, S.c is only needed for head (rows x h).
+    size_t c_elems = (S.use_fused_embed && S.use_cutlass_hidden)
+                         ? size_t(S.rows) * p.h
+                         : size_t(S.rows) * p.d;
+    CK(cudaMalloc(&S.c, c_elems * 4));
     for (int i = 0; i < 2; ++i) {
         CK(cudaMalloc(&S.dig[i], size_t(kBatchUnits) * 16));
         CK(cudaMallocHost(&S.hdig[i], size_t(kBatchUnits) * 16));
@@ -474,7 +490,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     if (!S.use_fused_embed) {
         if (autotune_layer_gemm(S.layers[0], S.x0)) return -1;
     }
-    if (nl > 2) {
+    if (nl > 2 && !S.use_cutlass_hidden) {
         if (autotune_layer_gemm(S.layers[1], S.act[0])) return -1;
         for (int l = 2; l < nl - 1; ++l) {
             S.layers[l].algo = S.layers[1].algo;
@@ -493,7 +509,6 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     SeedBytes sb;
     std::memcpy(sb.b, seed, 32);
 
-    // Generate weights & biases on aux_stream so batch 0 layer 0 starts as soon as W_0 is ready.
     for (size_t l = 0; l < S.layers.size(); ++l) {
         LayerDev& L = S.layers[l];
         if (prg_fill(sw, tpow::stream_w(uint32_t(l)), 0, uint64_t(L.out) * L.in, L.w, S.aux_stream)) return -1;
