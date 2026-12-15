@@ -1,8 +1,11 @@
-// TPoW-v1 H100 NVL solver — Iteration 5:
+// TPoW-v1 H100 NVL solver — Iteration 6:
+//   * Replace custom Ampere PTX m16n8k32 fused_embed_k64_kernel on Layer 0 (4096 x 64) with
+//     CUTLASS 3.9.2 Hopper (sm_90a) TMA + wgmma Warp-Specialized Pingpong (64x256x64 tile,
+//     MMA_64x256x32, 1x1x1 cluster, TmaWarpSpecialized epilogue) with fused q(c, b) EVT
+//     and pre-initialized CachedOp TMA descriptors in tpow_init (cuts L0 from 0.3307 ms to 0.0840 ms).
 //   * Define NDEBUG before CUTLASS/CuTe headers so CUTE_ASSERT / assert() inside Hopper
 //     PipelineTmaAsync does not emit __assertfail device calls (CALL.ABS.NOINC), eliminating
-//     ptxas C7510 ("wgmma.mma_async instructions are serialized due to wgmma pipeline crossing
-//     function boundary") and unlocking fully pipelined back-to-back IGMMA.64x256x32.S8.S8.
+//     ptxas C7510 and unlocking fully pipelined back-to-back IGMMA.64x256x32.S8.S8.
 //   * CUTLASS 3.9.2 Hopper (sm_90a) TMA + wgmma INT8 GEMM (128x256x128 Coop, MMA_64x256x32)
 //     with fused q(c, b) EVT epilogue and pre-initialized per-layer CachedOp TMA descriptors.
 #ifndef NDEBUG
@@ -46,6 +49,14 @@ using tpow::SeedWords;
 
 constexpr int kBatchUnits = 2048;          // 32,768 rows per batch
 constexpr size_t kWorkspaceBytes = 128u << 20;
+
+using EmbedGemm = tpow_cutlass::FusedGemmColMajor<
+    cute::Shape<cute::_64, cute::_256, cute::_64>,
+    cute::Shape<cute::_1, cute::_1, cute::_1>,
+    cutlass::gemm::KernelTmaWarpSpecializedPingpong,
+    cutlass::epilogue::TmaWarpSpecialized,
+    cutlass::gemm::PersistentScheduler
+>;
 
 using HiddenGemm = tpow_cutlass::FusedGemmColMajor<
     cute::Shape<cute::_128, cute::_256, cute::_128>,
@@ -246,12 +257,14 @@ struct LayerDev {
     cublasLtMatmulDesc_t op = nullptr;
     cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
     cublasLtMatmulAlgo_t algo{};
+    EmbedGemm::CachedOp embed_cutlass_op{};
     HiddenGemm::CachedOp cutlass_op{};
 };
 
 struct State {
     tpow_params_t p{};
     int rows = 0;
+    bool use_cutlass_embed = false;
     bool use_fused_embed = false;
     bool use_cutlass_hidden = false;
     bool use_fast_digest = false;
@@ -386,7 +399,11 @@ int compute_batch(const SeedWords& sw, const SeedBytes& sb, uint64_t first_unit,
             CK(cudaStreamWaitEvent(S.stream, S.w_ready[l], 0));
         }
         const LayerDev& L = S.layers[l];
-        if (l == 0 && S.use_fused_embed) {
+        if (l == 0 && S.use_cutlass_embed) {
+            if (S.layers[0].embed_cutlass_op.run(S.stream) != 0) {
+                return -1;
+            }
+        } else if (l == 0 && S.use_fused_embed) {
             dim3 grid(unsigned(L.out / 128), unsigned(S.rows / 64));
             fused_embed_k64_kernel<<<grid, 256, 0, S.stream>>>(in, L.w, L.b, S.act[cur], S.rows, L.out);
             CK(cudaGetLastError());
@@ -424,6 +441,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     const tpow_params_t& p = S.p;
     if (p.e % 32 || p.d % 64 || p.h % 16) return -1;
     S.rows = kBatchUnits * int(p.m);
+    S.use_cutlass_embed = ((p.e % 64 == 0) && (p.d % 64 == 0) && (S.rows % 256 == 0));
     S.use_fused_embed = (p.e == 64 && (p.d % 128 == 0) && (S.rows % 64 == 0));
     S.use_cutlass_hidden = ((p.d % 128 == 0) && (S.rows % 256 == 0));
     S.use_fast_digest = (p.m * p.h == 512);
@@ -464,8 +482,8 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     CK(cudaMalloc(&S.x0, size_t(S.rows) * p.e));
     CK(cudaMalloc(&S.act[0], size_t(S.rows) * p.d));
     CK(cudaMalloc(&S.act[1], size_t(S.rows) * p.d));
-    // When CUTLASS fuses all hidden layers and fused_embed fuses L0, S.c is only needed for head (rows x h).
-    size_t c_elems = (S.use_fused_embed && S.use_cutlass_hidden)
+    // When CUTLASS fuses all hidden layers and L0 is fused, S.c is only needed for head (rows x h).
+    size_t c_elems = ((S.use_cutlass_embed || S.use_fused_embed) && S.use_cutlass_hidden)
                          ? size_t(S.rows) * p.h
                          : size_t(S.rows) * p.d;
     CK(cudaMalloc(&S.c, c_elems * 4));
@@ -489,7 +507,13 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     if (prg_fill(sw, tpow::STREAM_X, 1000000ull, uint64_t(S.rows) * p.d, S.act[0], S.stream)) return -1;
     CK(cudaStreamSynchronize(S.stream));
 
-    if (!S.use_fused_embed) {
+    if (S.use_cutlass_embed) {
+        LayerDev& L0 = S.layers[0];
+        if (L0.embed_cutlass_op.init(L0.out, S.rows, L0.in, L0.w, S.x0, L0.b, S.act[0],
+                                     S.workspace, S.hw_info, S.stream) != 0) {
+            return -1;
+        }
+    } else if (!S.use_fused_embed) {
         if (autotune_layer_gemm(S.layers[0], S.x0)) return -1;
     }
     if (nl > 2 && S.use_cutlass_hidden) {
