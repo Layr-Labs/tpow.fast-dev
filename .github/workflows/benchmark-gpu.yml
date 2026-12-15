@@ -48,6 +48,7 @@ jobs:
       (inputs.track == 'h100-sxm' || inputs.track == 'h100-nvl' ||
        inputs.track == 'h200-sxm' || inputs.track == 'h100-sxm-gpucpu') &&
       (startsWith(github.ref, 'refs/heads/submissions/') ||
+       startsWith(github.ref, 'refs/heads/yukon/baseline/') ||
        github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on:
       - self-hosted
@@ -220,8 +221,8 @@ jobs:
           default_sha="$(git -C trusted rev-parse "origin/$DEFAULT_BRANCH")"
           submission_sha="$(git -C untrusted rev-parse HEAD)"
 
-          if [[ "$SUBMISSION_REF" == "refs/heads/$DEFAULT_BRANCH" && ( "$submission_sha" == "$harness_sha" || "$submission_sha" == "$default_sha" ) ]]; then
-            echo "default-branch baseline run ($submission_sha); skipping single-parent submission diff"
+          if [[ ( "$SUBMISSION_REF" == "refs/heads/$DEFAULT_BRANCH" || "$SUBMISSION_REF" == refs/heads/yukon/baseline/* ) && ( "$submission_sha" == "$harness_sha" || "$submission_sha" == "$default_sha" ) ]]; then
+            echo "baseline run ($SUBMISSION_REF @ $submission_sha); skipping single-parent submission diff"
             exit 0
           fi
 
