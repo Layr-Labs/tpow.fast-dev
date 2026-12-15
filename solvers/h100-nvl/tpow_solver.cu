@@ -46,7 +46,7 @@ constexpr int kBatchUnits = 2048;          // 32,768 rows per batch
 constexpr size_t kWorkspaceBytes = 128u << 20;
 
 using HiddenGemm = tpow_cutlass::FusedGemmColMajor<
-    cute::Shape<cute::_128, cute::_128, cute::_128>,
+    cute::Shape<cute::_128, cute::_256, cute::_128>,
     cute::Shape<cute::_1, cute::_1, cute::_1>,
     cutlass::gemm::KernelTmaWarpSpecializedCooperative,
     cutlass::epilogue::TmaWarpSpecializedCooperative,
@@ -244,6 +244,7 @@ struct LayerDev {
     cublasLtMatmulDesc_t op = nullptr;
     cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
     cublasLtMatmulAlgo_t algo{};
+    HiddenGemm::CachedOp cutlass_op{};
 };
 
 struct State {
@@ -390,8 +391,7 @@ int compute_batch(const SeedWords& sw, const SeedBytes& sb, uint64_t first_unit,
         } else if (l >= 1 && l + 1 < nl && S.use_cutlass_hidden) {
             size_t w_bytes = size_t(L.out) * size_t(L.in);
             if (w_bytes <= (32u << 20)) set_l2_window(L.w, w_bytes);
-            if (HiddenGemm::run(L.out, S.rows, L.in, L.w, in, L.b, S.act[cur],
-                                S.workspace, S.hw_info, S.stream) != 0) {
+            if (S.layers[l].cutlass_op.run(S.stream) != 0) {
                 return -1;
             }
         } else {
@@ -423,7 +423,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     if (p.e % 32 || p.d % 64 || p.h % 16) return -1;
     S.rows = kBatchUnits * int(p.m);
     S.use_fused_embed = (p.e == 64 && (p.d % 128 == 0) && (S.rows % 64 == 0));
-    S.use_cutlass_hidden = ((p.d % 128 == 0) && (S.rows % 128 == 0));
+    S.use_cutlass_hidden = ((p.d % 128 == 0) && (S.rows % 256 == 0));
     S.use_fast_digest = (p.m * p.h == 512);
 
     cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
@@ -490,7 +490,18 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     if (!S.use_fused_embed) {
         if (autotune_layer_gemm(S.layers[0], S.x0)) return -1;
     }
-    if (nl > 2 && !S.use_cutlass_hidden) {
+    if (nl > 2 && S.use_cutlass_hidden) {
+        // Layer 0 writes S.act[0], so layer l (1..nl-2) reads S.act[(l-1)&1] and writes S.act[l&1].
+        for (int l = 1; l < nl - 1; ++l) {
+            LayerDev& L = S.layers[l];
+            const int8_t* in_ptr = S.act[(l - 1) & 1];
+            int8_t* out_ptr = S.act[l & 1];
+            if (L.cutlass_op.init(L.out, S.rows, L.in, L.w, in_ptr, L.b, out_ptr,
+                                  S.workspace, S.hw_info, S.stream) != 0) {
+                return -1;
+            }
+        }
+    } else if (nl > 2) {
         if (autotune_layer_gemm(S.layers[1], S.act[0])) return -1;
         for (int l = 2; l < nl - 1; ++l) {
             S.layers[l].algo = S.layers[1].algo;

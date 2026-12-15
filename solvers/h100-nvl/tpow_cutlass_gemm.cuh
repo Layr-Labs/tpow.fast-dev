@@ -175,6 +175,50 @@ struct FusedGemmColMajor {
         return Gemm::get_workspace_size(args);
     }
 
+    struct CachedOp {
+        Gemm op{};
+        bool ready = false;
+        bool needs_reinit = false;
+        typename Gemm::Arguments args{};
+        void* workspace = nullptr;
+
+        int init(int out_dim, int rows, int in_dim,
+                 const int8_t* w, const int8_t* x, const uint32_t* bias, int8_t* d,
+                 void* ws, const cutlass::KernelHardwareInfo& hw_info,
+                 cudaStream_t stream,
+                 int max_swizzle = 1,
+                 RasterOrderOptions raster = RasterOrderOptions::Heuristic) {
+            args = make_args(out_dim, rows, in_dim, w, x, bias, d, hw_info, max_swizzle, raster);
+            workspace = ws;
+            needs_reinit = (Gemm::get_workspace_size(args) > 0);
+            cutlass::Status st = op.can_implement(args);
+            if (st != cutlass::Status::kSuccess) {
+                std::fprintf(stderr, "cutlass can_implement failed: %d\n", int(st));
+                return -1;
+            }
+            st = op.initialize(args, ws, stream);
+            if (st != cutlass::Status::kSuccess) {
+                std::fprintf(stderr, "cutlass initialize failed: %d\n", int(st));
+                return -1;
+            }
+            ready = true;
+            return 0;
+        }
+
+        int run(cudaStream_t stream) {
+            if (needs_reinit) {
+                cutlass::Status st = op.initialize(args, workspace, stream);
+                if (st != cutlass::Status::kSuccess) return -1;
+            }
+            cutlass::Status st = op.run(stream);
+            if (st != cutlass::Status::kSuccess) {
+                std::fprintf(stderr, "cutlass run failed: %d\n", int(st));
+                return -1;
+            }
+            return 0;
+        }
+    };
+
     static int run(
         int out_dim, int rows, int in_dim,
         const int8_t* w, const int8_t* x, const uint32_t* bias, int8_t* d,
