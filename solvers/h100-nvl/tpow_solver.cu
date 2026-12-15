@@ -64,7 +64,8 @@ using HiddenGemm = tpow_cutlass::FusedGemmColMajor<
     cutlass::gemm::KernelTmaWarpSpecializedCooperative,
     cutlass::epilogue::TmaWarpSpecializedCooperative,
     cutlass::gemm::PersistentScheduler,
-    uint8_t
+    uint8_t,
+    cute::Shape<cute::_128, cute::_64>
 >;
 
 using HeadGemm = tpow_cutlass::FusedGemmRowMajor<
@@ -115,6 +116,59 @@ __global__ void fold_bias_s8u8_kernel(const int8_t* __restrict__ w,
         uint32_t b_adj = (b[warp_id] - (static_cast<uint32_t>(sum) << 7)) * tpow::Q_MUL;
         if (xor_out_sign) b_adj ^= 0x80000000u;
         b[warp_id] = b_adj;
+    }
+}
+
+// Fused PRG weight generation + in-register __dp4a row-sum bias folding for W_l (in_dim == 4096):
+// Each 128-thread (4-warp) CTA generates exactly one 4096-byte row j = blockIdx.x of W_l (128 blocks
+// of 32 bytes), writes W_l[j, 0..4095] via coalesced uint4 stores, sums all 4096 int8 weights in
+// registers using __dp4a without re-reading W_l from memory, and updates b_l[j] in place.
+__global__ void prg_w4096_and_fold_bias_kernel(tpow::PrgMidstate mid_w,
+                                               int8_t* __restrict__ w,
+                                               uint32_t* __restrict__ b,
+                                               uint32_t xor_out_mask) {
+    const uint32_t j = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t blk = uint64_t(j) * 128ULL + tid;
+
+    uint32_t rw[8];
+    tpow::prg_block_mid(mid_w, blk, rw);
+
+    uint4 v0, v1;
+    v0.x = tpow::bswap32(rw[0]); v0.y = tpow::bswap32(rw[1]);
+    v0.z = tpow::bswap32(rw[2]); v0.w = tpow::bswap32(rw[3]);
+    v1.x = tpow::bswap32(rw[4]); v1.y = tpow::bswap32(rw[5]);
+    v1.z = tpow::bswap32(rw[6]); v1.w = tpow::bswap32(rw[7]);
+
+    uint4* out4 = reinterpret_cast<uint4*>(w + size_t(j) * 4096ULL + tid * 32ULL);
+    out4[0] = v0;
+    out4[1] = v1;
+
+    int32_t sum = 0;
+    sum = __dp4a(int(v0.x), 0x01010101, sum);
+    sum = __dp4a(int(v0.y), 0x01010101, sum);
+    sum = __dp4a(int(v0.z), 0x01010101, sum);
+    sum = __dp4a(int(v0.w), 0x01010101, sum);
+    sum = __dp4a(int(v1.x), 0x01010101, sum);
+    sum = __dp4a(int(v1.y), 0x01010101, sum);
+    sum = __dp4a(int(v1.z), 0x01010101, sum);
+    sum = __dp4a(int(v1.w), 0x01010101, sum);
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    }
+
+    __shared__ int32_t warp_sums[4];
+    if ((tid & 31u) == 0u) {
+        warp_sums[tid >> 5] = sum;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        int32_t row_sum = warp_sums[0] + warp_sums[1] + warp_sums[2] + warp_sums[3];
+        uint32_t b_adj = (b[j] - (static_cast<uint32_t>(row_sum) << 7)) * tpow::Q_MUL;
+        b[j] = b_adj ^ xor_out_mask;
     }
 }
 
@@ -320,6 +374,9 @@ struct State {
     bool use_cutlass_hidden = false;
     bool use_cutlass_head = false;
     bool use_fast_digest = false;
+    bool has_gemm_graph = false;
+    cudaGraph_t gemm_graph = nullptr;
+    cudaGraphExec_t gemm_graph_exec = nullptr;
     cudaStream_t stream = nullptr;
     cudaStream_t aux_stream = nullptr;
     cublasLtHandle_t lt = nullptr;
@@ -467,36 +524,41 @@ int compute_batch(const SeedWords& sw, const SeedBytes& sb, uint64_t first_unit,
     int cur = 0;
     const size_t nl = S.layers.size();
 
-    for (size_t l = 0; l < nl; ++l) {
-        if (wait_weights && l < 8 && S.w_ready[l]) {
-            CK(cudaStreamWaitEvent(S.stream, S.w_ready[l], 0));
+    if (!wait_weights && S.has_gemm_graph) {
+        CK(cudaGraphLaunch(S.gemm_graph_exec, S.stream));
+        in = S.act[(nl - 1) & 1];
+    } else {
+        for (size_t l = 0; l < nl; ++l) {
+            if (wait_weights && l < 8 && S.w_ready[l]) {
+                CK(cudaStreamWaitEvent(S.stream, S.w_ready[l], 0));
+            }
+            const LayerDev& L = S.layers[l];
+            if (l == 0 && S.use_cutlass_embed) {
+                if (S.layers[0].embed_cutlass_op.run(S.stream) != 0) {
+                    return -1;
+                }
+            } else if (l == 0 && S.use_fused_embed) {
+                dim3 grid(unsigned(L.out / 128), unsigned(S.rows / 64));
+                fused_embed_k64_kernel<<<grid, 256, 0, S.stream>>>(in, L.w, L.b, S.act[cur], S.rows, L.out);
+                CK(cudaGetLastError());
+            } else if (l >= 1 && l + 1 < nl && S.use_cutlass_hidden) {
+                if (S.layers[l].cutlass_op.run(S.stream) != 0) {
+                    return -1;
+                }
+            } else if (l + 1 == nl && S.use_cutlass_head) {
+                if (S.layers[l].head_cutlass_op.run(S.stream) != 0) {
+                    return -1;
+                }
+            } else {
+                if (gemm_cublas(L, in)) return -1;
+                uint64_t n16 = uint64_t(S.rows) * L.out / 16;
+                requant16_kernel<<<unsigned((n16 + 255) / 256), 256, 0, S.stream>>>(
+                    S.c, L.b, S.act[cur], n16, uint32_t(L.out / 16));
+                CK(cudaGetLastError());
+            }
+            in = S.act[cur];
+            cur ^= 1;
         }
-        const LayerDev& L = S.layers[l];
-        if (l == 0 && S.use_cutlass_embed) {
-            if (S.layers[0].embed_cutlass_op.run(S.stream) != 0) {
-                return -1;
-            }
-        } else if (l == 0 && S.use_fused_embed) {
-            dim3 grid(unsigned(L.out / 128), unsigned(S.rows / 64));
-            fused_embed_k64_kernel<<<grid, 256, 0, S.stream>>>(in, L.w, L.b, S.act[cur], S.rows, L.out);
-            CK(cudaGetLastError());
-        } else if (l >= 1 && l + 1 < nl && S.use_cutlass_hidden) {
-            if (S.layers[l].cutlass_op.run(S.stream) != 0) {
-                return -1;
-            }
-        } else if (l + 1 == nl && S.use_cutlass_head) {
-            if (S.layers[l].head_cutlass_op.run(S.stream) != 0) {
-                return -1;
-            }
-        } else {
-            if (gemm_cublas(L, in)) return -1;
-            uint64_t n16 = uint64_t(S.rows) * L.out / 16;
-            requant16_kernel<<<unsigned((n16 + 255) / 256), 256, 0, S.stream>>>(
-                S.c, L.b, S.act[cur], n16, uint32_t(L.out / 16));
-            CK(cudaGetLastError());
-        }
-        in = S.act[cur];
-        cur ^= 1;
     }
 
     if (S.use_fast_digest) {
@@ -618,6 +680,20 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 
     if (compute_batch(sw, sb, 0, 0, false)) return -1;
     CK(cudaStreamSynchronize(S.stream));
+
+    if (S.use_cutlass_embed && S.use_cutlass_hidden && S.use_cutlass_head) {
+        CK(cudaStreamBeginCapture(S.stream, cudaStreamCaptureModeGlobal));
+        if (S.layers[0].embed_cutlass_op.run(S.stream) != 0) return -1;
+        for (int l = 1; l < nl - 1; ++l) {
+            if (S.layers[l].cutlass_op.run(S.stream) != 0) return -1;
+        }
+        if (S.layers[nl - 1].head_cutlass_op.run(S.stream) != 0) return -1;
+        CK(cudaStreamEndCapture(S.stream, &S.gemm_graph));
+        CK(cudaGraphInstantiate(&S.gemm_graph_exec, S.gemm_graph, nullptr, nullptr, 0));
+        S.has_gemm_graph = true;
+        CK(cudaGraphLaunch(S.gemm_graph_exec, S.stream));
+        CK(cudaStreamSynchronize(S.stream));
+    }
     return 0;
 }
 
@@ -631,18 +707,26 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     const bool use_s8u8 = (S.use_cutlass_embed && S.use_cutlass_hidden && nl >= 3);
     for (int l = 0; l < nl; ++l) {
         LayerDev& L = S.layers[l];
-        if (prg_fill(sw, tpow::stream_w(uint32_t(l)), 0, uint64_t(L.out) * L.in, L.w, S.aux_stream)) return -1;
         if (prg_fill(sw, tpow::stream_b(uint32_t(l)), 0, uint64_t(L.out) * 4, L.b, S.aux_stream)) return -1;
-        if (use_s8u8) {
-            const int last_fold = S.use_cutlass_head ? nl : (nl - 1);
-            if (l == 0) {
-                bias_xor_sign_kernel<<<unsigned((L.out + 255) / 256), 256, 0, S.aux_stream>>>(L.b, L.out);
-                CK(cudaGetLastError());
-            } else if (l >= 1 && l < last_fold) {
-                bool xor_out = S.use_cutlass_head ? (l + 1 < nl) : (l + 1 < nl - 1);
-                fold_bias_s8u8_kernel<<<unsigned((L.out + 3) / 4), 128, 0, S.aux_stream>>>(
-                    L.w, L.b, L.out, L.in, xor_out);
-                CK(cudaGetLastError());
+        const int last_fold = S.use_cutlass_head ? nl : (nl - 1);
+        if (use_s8u8 && l >= 1 && l < last_fold && L.in == 4096) {
+            bool xor_out = S.use_cutlass_head ? (l + 1 < nl) : (l + 1 < nl - 1);
+            tpow::PrgMidstate mid_w = tpow::make_prg_midstate(sw, tpow::stream_w(uint32_t(l)));
+            prg_w4096_and_fold_bias_kernel<<<unsigned(L.out), 128, 0, S.aux_stream>>>(
+                mid_w, L.w, L.b, xor_out ? 0x80000000u : 0u);
+            CK(cudaGetLastError());
+        } else {
+            if (prg_fill(sw, tpow::stream_w(uint32_t(l)), 0, uint64_t(L.out) * L.in, L.w, S.aux_stream)) return -1;
+            if (use_s8u8) {
+                if (l == 0) {
+                    bias_xor_sign_kernel<<<unsigned((L.out + 255) / 256), 256, 0, S.aux_stream>>>(L.b, L.out);
+                    CK(cudaGetLastError());
+                } else if (l >= 1 && l < last_fold) {
+                    bool xor_out = S.use_cutlass_head ? (l + 1 < nl) : (l + 1 < nl - 1);
+                    fold_bias_s8u8_kernel<<<unsigned((L.out + 3) / 4), 128, 0, S.aux_stream>>>(
+                        L.w, L.b, L.out, L.in, xor_out);
+                    CK(cudaGetLastError());
+                }
             }
         }
         if (l < 8 && S.w_ready[l]) {
