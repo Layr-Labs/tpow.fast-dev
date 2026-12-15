@@ -4,6 +4,10 @@
 // q(c, b) = int8(((uint32_t(c) + b) * 0x9E3779B1u) >> 24), and TMA-store int8 D directly.
 #pragma once
 
+#ifndef NDEBUG
+#define NDEBUG
+#endif
+
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstdio>

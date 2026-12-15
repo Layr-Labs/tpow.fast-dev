@@ -1,11 +1,13 @@
-// TPoW-v1 H100 NVL solver — Iteration 3:
-//   * CUTLASS 3.9.2 Hopper (sm_90a) TMA + wgmma INT8 GEMM with fused q(c, b) EVT epilogue
-//     for all 4 hidden 4096x4096 layers (KernelTmaWarpSpecializedCooperative, 128x128x128 tile,
-//     1x1x1 cluster, StageCountAutoCarveout, zero-SMEM Sm90ColBroadcast bias, ElementC=void).
-//     Eliminates 4 GiB/batch of int32 C HBM write-back and reload traffic (-76%+ HBM traffic)!
-//   * Custom PTX mma.m16n8k32 fused Embed (4096x64) + q(c, b) kernel (eliminates 1 GiB/batch on L0).
-//   * Word-aligned 9-block SHA-256 unit_digest_512 + aux_stream overlap for weight PRG & D2H.
-//   * Macro-batch kBatchUnits=2048 (32,768 rows), L2 persisting weight window, BlockingSync.
+// TPoW-v1 H100 NVL solver — Iteration 5:
+//   * Define NDEBUG before CUTLASS/CuTe headers so CUTE_ASSERT / assert() inside Hopper
+//     PipelineTmaAsync does not emit __assertfail device calls (CALL.ABS.NOINC), eliminating
+//     ptxas C7510 ("wgmma.mma_async instructions are serialized due to wgmma pipeline crossing
+//     function boundary") and unlocking fully pipelined back-to-back IGMMA.64x256x32.S8.S8.
+//   * CUTLASS 3.9.2 Hopper (sm_90a) TMA + wgmma INT8 GEMM (128x256x128 Coop, MMA_64x256x32)
+//     with fused q(c, b) EVT epilogue and pre-initialized per-layer CachedOp TMA descriptors.
+#ifndef NDEBUG
+#define NDEBUG
+#endif
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 
