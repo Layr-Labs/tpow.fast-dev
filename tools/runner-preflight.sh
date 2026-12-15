@@ -354,9 +354,22 @@ else
   posture 0 "IPv6 instance metadata endpoint unreachable"
 fi
 
-if [[ -n "${TPOW_EGRESS_DENY_TARGETS:-}" ]]; then
+# GitHub actions/runner's .env parser does not strip outer shell quotes; strip
+# matching outer quotes so `TPOW_EGRESS_DENY_TARGETS="a:1 b:2"` works and never
+# passes literal quote characters into target #1 or the final target's port.
+deny_targets="${TPOW_EGRESS_DENY_TARGETS:-}"
+if [[ "$deny_targets" == \"*\" && ${#deny_targets} -ge 2 ]]; then
+  deny_targets="${deny_targets#\"}"
+  deny_targets="${deny_targets%\"}"
+elif [[ "$deny_targets" == \'*\' && ${#deny_targets} -ge 2 ]]; then
+  deny_targets="${deny_targets#\'}"
+  deny_targets="${deny_targets%\'}"
+fi
+
+read -r -a deny_target_list <<< "$deny_targets"
+if (( ${#deny_target_list[@]} > 0 )); then
   i=0
-  for t in $TPOW_EGRESS_DENY_TARGETS; do
+  for t in "${deny_target_list[@]}"; do
     i=$((i + 1))
     if ! parse_host_port "$t"; then
       posture 1 "deny target #$i is malformed (expected host:port or [ipv6]:port)"
