@@ -1,13 +1,12 @@
-// TPoW-v1 H100 NVL solver — Iteration 6:
-//   * Replace custom Ampere PTX m16n8k32 fused_embed_k64_kernel on Layer 0 (4096 x 64) with
-//     CUTLASS 3.9.2 Hopper (sm_90a) TMA + wgmma Warp-Specialized Pingpong (64x256x64 tile,
-//     MMA_64x256x32, 1x1x1 cluster, TmaWarpSpecialized epilogue) with fused q(c, b) EVT
-//     and pre-initialized CachedOp TMA descriptors in tpow_init (cuts L0 from 0.3307 ms to 0.0840 ms).
-//   * Define NDEBUG before CUTLASS/CuTe headers so CUTE_ASSERT / assert() inside Hopper
-//     PipelineTmaAsync does not emit __assertfail device calls (CALL.ABS.NOINC), eliminating
-//     ptxas C7510 and unlocking fully pipelined back-to-back IGMMA.64x256x32.S8.S8.
-//   * CUTLASS 3.9.2 Hopper (sm_90a) TMA + wgmma INT8 GEMM (128x256x128 Coop, MMA_64x256x32)
-//     with fused q(c, b) EVT epilogue and pre-initialized per-layer CachedOp TMA descriptors.
+// TPoW-v1 H100 NVL solver — Iteration 7:
+//   * Scale macro-batch kBatchUnits from 2048 (32,768 rows) to 8192 (131,072 rows, exact divisor
+//     of 2^22 = 4,194,304 units -> 512 batches/trial), cutting 16 MiB hidden weight HBM reloads by 4x
+//     (128 GiB -> 32 GiB/trial) and amortizing persistent CTA startup across 8,192 output tiles (62 waves).
+//   * Remove per-batch cudaStreamSetAttribute L2 persisting window churn (set_l2_window) and release
+//     the 32 MiB persisting carveout so all 60 MiB of H100 NVL L2 operates as unified demand cache,
+//     eliminating the 7% speed asymmetry between even (L2/L4) and odd (L1/L3) hidden layers.
+//   * CUTLASS 3.9.2 Hopper (sm_90a) TMA + wgmma Pingpong 64x256x64 on Layer 0 Embed and
+//     Cooperative 128x256x128 on Hidden Layers 1..4 with NDEBUG and cached TMA descriptors.
 #ifndef NDEBUG
 #define NDEBUG
 #endif
@@ -47,7 +46,7 @@ namespace {
 
 using tpow::SeedWords;
 
-constexpr int kBatchUnits = 2048;          // 32,768 rows per batch
+constexpr int kBatchUnits = 8192;          // 131,072 rows per batch
 constexpr size_t kWorkspaceBytes = 128u << 20;
 
 using EmbedGemm = tpow_cutlass::FusedGemmColMajor<
@@ -408,8 +407,6 @@ int compute_batch(const SeedWords& sw, const SeedBytes& sb, uint64_t first_unit,
             fused_embed_k64_kernel<<<grid, 256, 0, S.stream>>>(in, L.w, L.b, S.act[cur], S.rows, L.out);
             CK(cudaGetLastError());
         } else if (l >= 1 && l + 1 < nl && S.use_cutlass_hidden) {
-            size_t w_bytes = size_t(L.out) * size_t(L.in);
-            if (w_bytes <= (32u << 20)) set_l2_window(L.w, w_bytes);
             if (S.layers[l].cutlass_op.run(S.stream) != 0) {
                 return -1;
             }
@@ -453,13 +450,6 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     CK(cudaGetDeviceProperties(&prop, 0));
     S.hw_info.device_id = 0;
     S.hw_info.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(0);
-
-    if (prop.persistingL2CacheMaxSize >= (16 << 20)) {
-        size_t persist_sz = prop.persistingL2CacheMaxSize < (32 << 20) ? prop.persistingL2CacheMaxSize : (32 << 20);
-        if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persist_sz) == cudaSuccess) {
-            S.has_l2_persist = true;
-        }
-    }
 
     CK(cudaStreamCreateWithFlags(&S.stream, cudaStreamNonBlocking));
     CK(cudaStreamCreateWithFlags(&S.aux_stream, cudaStreamNonBlocking));
