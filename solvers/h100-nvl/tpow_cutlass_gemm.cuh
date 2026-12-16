@@ -66,7 +66,8 @@ template <
     class MainloopSchedule,
     class EpilogueSchedule,
     class TileScheduler = cutlass::gemm::PersistentScheduler,
-    class ElemB = int8_t
+    class ElemB = int8_t,
+    class EpilogueTileType = cutlass::epilogue::collective::EpilogueTileAuto
 >
 struct FusedGemmColMajor {
     using ElementA = int8_t;
@@ -109,7 +110,7 @@ struct FusedGemmColMajor {
     using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
         cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp,
         TileShape, ClusterShape,
-        cutlass::epilogue::collective::EpilogueTileAuto,
+        EpilogueTileType,
         ElementAccumulator, ElementCompute,
         ElementC, LayoutC, AlignmentC,
         ElementD, LayoutD, AlignmentD,
@@ -256,7 +257,8 @@ template <
     class MainloopSchedule,
     class EpilogueSchedule,
     class TileScheduler = cutlass::gemm::PersistentScheduler,
-    class ElemA = int8_t
+    class ElemA = int8_t,
+    class EpilogueTileType = cutlass::epilogue::collective::EpilogueTileAuto
 >
 struct FusedGemmRowMajor {
     using ElementA = ElemA;
@@ -299,7 +301,7 @@ struct FusedGemmRowMajor {
     using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
         cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp,
         TileShape, ClusterShape,
-        cutlass::epilogue::collective::EpilogueTileAuto,
+        EpilogueTileType,
         ElementAccumulator, ElementCompute,
         ElementC, LayoutC, AlignmentC,
         ElementD, LayoutD, AlignmentD,
