@@ -66,11 +66,12 @@ jobs:
       score: ${{ steps.score.outputs.value }}
     env:
       TRACK: ${{ inputs.track }}
-      # Do NOT bind TPOW_REQUIRE_CGROUP / TPOW_PREFLIGHT_STRICT directly here:
-      # unset repository variables evaluate to "" and would clobber host-set 1
-      # values on an upstream copy (Pass 4, HIGH-3). Resolved fail-closed below.
+      # Do NOT bind TPOW_REQUIRE_CGROUP / TPOW_PREFLIGHT_STRICT / TPOW_GPU_INDEX
+      # directly here: unset repository variables evaluate to "" and would
+      # clobber host-set values on an upstream copy (Pass 4, HIGH-3). Resolved below.
       REPO_REQUIRE_CGROUP: ${{ vars.TPOW_REQUIRE_CGROUP }}
       REPO_PREFLIGHT_STRICT: ${{ vars.TPOW_PREFLIGHT_STRICT }}
+      REPO_GPU_INDEX: ${{ vars.TPOW_GPU_INDEX }}
       # Disable global /etc/gitconfig git-lfs smudge filters during untrusted checkout.
       GIT_LFS_SKIP_SMUDGE: "1"
     steps:
@@ -117,11 +118,14 @@ jobs:
           }
           req_cgroup="$(resolve_guardrail "${TPOW_REQUIRE_CGROUP:-}" "${REPO_REQUIRE_CGROUP:-}")"
           preflight_strict="$(resolve_guardrail "${TPOW_PREFLIGHT_STRICT:-}" "${REPO_PREFLIGHT_STRICT:-}")"
+          gpu_idx="${REPO_GPU_INDEX:-${TPOW_GPU_INDEX:-0}}"
+          [[ "$gpu_idx" =~ ^[0-9]+$ ]] || { echo "invalid TPOW_GPU_INDEX" >&2; exit 1; }
           {
             echo "TPOW_REQUIRE_CGROUP=$req_cgroup"
             echo "TPOW_PREFLIGHT_STRICT=$preflight_strict"
+            echo "TPOW_GPU_INDEX=$gpu_idx"
           } >> "$GITHUB_ENV"
-          echo "posture: TPOW_REQUIRE_CGROUP=$req_cgroup TPOW_PREFLIGHT_STRICT=$preflight_strict"
+          echo "posture: TPOW_REQUIRE_CGROUP=$req_cgroup TPOW_PREFLIGHT_STRICT=$preflight_strict TPOW_GPU_INDEX=$gpu_idx"
 
           # Wipe any stale staging/result dirs left by an earlier interrupted run.
           rm -rf -- _upload trusted/results
