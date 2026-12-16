@@ -37,7 +37,7 @@
 \node[draw=tpowAmber, dashed, rounded corners=2pt, fill=tpowLightAmber!60, align=left, font=\scriptsize, inner sep=5pt, text width=10.0cm, anchor=north west] (qdef) at (-0.82, -1.15) {%
   \textbf{Exact \texttt{int32} GEMM + Requantization $q(c,b)$:} $|c_j| \le 4096\cdot 128^2 = 2^{26} < 2^{31}$ (overflow-free, schedule-invariant)\\[2pt]
   $q(c,b) = \mathrm{int8}\big(((\mathrm{u32}(c)+b)\cdot \texttt{0x9E3779B1} \bmod 2^{32}) \gg 24\big)$\\[2pt]
-  Every single bit of $c$ or $b$ flips $q(c,b)$ with probability $1$ (Proposition~3)
+  Every single bit of $c$ or $b$ flips $q(c,b)$ with probability $1$ (Proposition~\ref{prop:q_sens})
 };
 
 \node[draw=tpowNavy, dashed, rounded corners=2pt, fill=tpowLightGray, align=left, font=\scriptsize, inner sep=5pt, text width=5.45cm, anchor=north east] (unitdef) at (17.07, -1.15) {%
