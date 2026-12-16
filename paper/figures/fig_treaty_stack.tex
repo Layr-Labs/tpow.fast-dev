@@ -12,13 +12,13 @@
 };
 
 \node[stack, draw=tpowAmber!90!black, fill=tpowLightAmber, above=0.56cm of L1] (L2) {%
-  \textbf{Layer 2: Chip Binding, Physical Telemetry \& Interconnect Control}\\[2pt]
-  \scriptsize Near-term (2026--2030): CVM + GPU-CC attestation + Rogowski supply-current probes + RTT/egress certifiers ($<0.1\text{ Gbps}$ blocks DiLoCo) $\bullet$ Long-term (3--7+ yr): open FlexHEG / HEM silicon%
+  \textbf{Layer 2: Physical Telemetry, Interconnect Control \& Chip Binding}\\[2pt]
+  \scriptsize Near-term (2026--2030): Rogowski supply-current probes + egress certifiers ($<0.1\text{ Gbps}$ blocks DiLoCo) + local probes; opt.\ CVM/GPU-CC (unviable standalone in treaties) $\bullet$ Long-term (3--7+ yr): open FlexHEG / HEM silicon%
 };
 
 \node[stack, draw=tpowTeal, very thick, fill=tpowLightTeal, above=0.56cm of L2] (L3) {%
   \textbf{Layer 3: Workload Accounting \& Compute Exhaustion}\ \textcolor{tpowTeal}{\scriptsize\bfseries [TPoW Layer]}\\[2pt]
-  \scriptsize Active serving/training: PoUW + ZK / optimistic training proofs $\bullet$ Idle/paused pools: continuous TPoW + VRAM proof $\bullet$ Intra-inference slack: interleaved TPoW $\bullet$ Calibration: episodic TPoW%
+  \scriptsize Active serving/training: PoUW + ZK inference (FlashProve / Attestable) / sampled ZK training $\bullet$ Idle/paused pools: purely software \tpow{} + VRAM probe $\bullet$ Intra-inference slack: interleaved \tpow{} $\bullet$ Calibration: episodic \tpow{}%
 };
 
 \node[stack, draw=tpowNavy, fill=tpowLightBlue, above=0.56cm of L3] (L4) {%
@@ -34,7 +34,7 @@
 % Right: TPoW's Four Deployment Roles widened so titles fit cleanly on single lines
 \node[role, draw=tpowTeal, fill=white, anchor=north west] (R1) at ([xshift=0.90cm]L4.north east) {%
   \textbf{Role 1: Software Bridge (2026--2030)}\\
-  Deploys on installed H100/H200/B200 fleets before HEM silicon turnover.%
+  Purely software-only on installed H100/H200/B200 fleets (no TEE or HEM required).%
 };
 
 \node[role, draw=tpowTeal, fill=white, below=0.46cm of R1] (R2) {%

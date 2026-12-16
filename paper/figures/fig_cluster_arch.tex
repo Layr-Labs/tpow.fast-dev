@@ -25,21 +25,21 @@
 \node[anchor=north west, font=\scriptsize\bfseries, text=tpowRed!85!black] at (0.20, 5.05) {ENTITY 2: UNTRUSTED DATACENTER (10,000 H100s)};
 
 % Out-of-band TVA sensors & Cluster Control Plane (y around 3.88)
-\node[phy, text width=6.6cm] (phys) at (3.65, 3.88) {\textbf{Entity 4: Out-of-Band Physical Telemetry}\\\scriptsize Substation MW meter + rack Rogowski current probes\\\scriptsize Out-of-band RTT / egress network certifier};
+\node[phy, text width=6.6cm] (phys) at (3.65, 3.88) {\textbf{Entity 4: Out-of-Band Physical Telemetry}\\\scriptsize Substation MW meter + rack Rogowski current probes\\\scriptsize Egress certifier (+ local ms-probe RTT, opt.)};
 
 \node[untr, text width=8.2cm] (ctrl) at (12.15, 3.88) {\textbf{Untrusted Cluster Control Plane (Slurm / K8s)}\\\scriptsize Multicast $r_e$ ($<50\text{ ms}$) $\bullet$ Aggregate Facility Super-Root\\\scriptsize Collect $k{=}32$ Merkle openings/GPU/epoch};
 
-% Per-GPU Attested Execution Cell (y in [0.00, 2.35])
+% Per-GPU Execution Cell (y in [0.00, 2.35])
 \draw[draw=tpowTeal, thick, rounded corners=2.5pt, fill=white] (0.30, 0.00) rectangle (16.50, 2.35);
 % Banner strictly left of x=8.8 so dispatch arrow at x=10.10 never crosses text!
-\node[anchor=north west, font=\scriptsize\bfseries, text=tpowTeal] at (0.50, 2.25) {ENTITIES 3 \& 4a: ATTESTED CELL ($\times 10{,}000$; MIG/MPS off)};
+\node[anchor=north west, font=\scriptsize\bfseries, text=tpowTeal] at (0.50, 2.25) {ENTITY 3: EXECUTION CELL ($\times 10{,}000$; Software; Opt.\ TEE)};
 
-\node[encl, text width=5.6cm] (cvm) at (3.50, 0.90) {\textbf{CVM (AMD SEV-SNP / Intel TDX)}\\\scriptsize Measured open runner $\bullet$ RFC 6962 tree (2.05 GiB)\\\scriptsize Sign $\text{claim}_{e,i}$ bound to SPDM nonce};
+\node[encl, text width=5.6cm] (cvm) at (3.50, 0.90) {\textbf{Host Runner (Software; Opt.\ CVM)}\\\scriptsize Open runner $\bullet$ RFC 6962 tree (2.05 GiB/ep.)\\\scriptsize Sign $\text{claim}_{e,i}$ (opt.\ SPDM/TEE quote)};
 
-\node[encl, text width=5.55cm] (gpu) at (13.38, 0.90) {\textbf{NVIDIA H100 SXM5 (CC Mode)}\\\scriptsize $W_0..W_5$ (64.4 MiB) + fused tiles in HBM3\\\scriptsize 700 W stock TDP $\bullet$ ECC on $\bullet$ Hardware RoT};
+\node[encl, text width=5.55cm] (gpu) at (13.38, 0.90) {\textbf{NVIDIA H100 SXM5 (Opt.\ CC)}\\\scriptsize $W_0..W_5$ (64.4 MiB) + fused tiles in HBM3\\\scriptsize 700 W stock TDP $\bullet$ ECC on $\bullet$ Opt.\ HW RoT};
 
-% Generous PCIe arrow between CVM and GPU
-\draw[<->, very thick, draw=tpowTeal] (cvm.east) -- node[above, lbl, yshift=2pt] {PCIe Gen5 AES-GCM} node[below, lbl, yshift=-2pt] {\textbf{11.66 MiB/s} ($D_u$ only; 0.02\%)} (gpu.west);
+% Generous PCIe arrow between host runner and GPU
+\draw[<->, very thick, draw=tpowTeal] (cvm.east) -- node[above, lbl, yshift=2pt] {PCIe Gen5 (opt.\ AES-GCM)} node[below, lbl, yshift=-2pt] {\textbf{11.66 MiB/s} ($D_u$ only; 0.02\%)} (gpu.west);
 
 % Clean arrows between Entity 1 and Entity 2 (in wide 1.15cm corridor y in [5.15, 6.30]) -- ZERO text crossings!
 \draw[->, thick, draw=tpowNavy] (beacon.south) -- (2.75, 5.92) -- (12.15, 5.92) -- (ctrl.north);
@@ -60,7 +60,7 @@
 \node[anchor=north west, font=\scriptsize\bfseries, text=tpowNavy] at (0.20, -1.10) {ENTITY 5: TRUSTLESS OFFLINE AUDITORS \& PUBLIC VERIFIERS (zero shared secrets required)};
 
 \node[aud, text width=15.9cm] (audbox) at (8.40, -2.00) {%
-  \scriptsize 1.\ Verify BLS($r_e, r_c$), log inclusion $< r_c$, CVM/GPU SPDM chain \quad$\bullet$\quad
+  \scriptsize 1.\ Verify BLS($r_e, r_c$), log inclusion $< r_c$, claim sig (opt.\ SPDM) \quad$\bullet$\quad
   2.\ Recompute $k{=}32$ units/GPU/epoch on CPU (\textbf{121 VNNI} or \textbf{6 AMX} cores / 10k GPUs) \quad$\bullet$\quad
   3.\ Cross-check $\rho_{e,i}$ vs.\ MW \& Rogowski logs%
 };

@@ -1005,3 +1005,70 @@
   howpublished = {drand Documentation (quicknet unchained {BLS12-381} beacon)},
   url          = {https://drand.love/docs/cryptography/}
 }
+
+% ------------------------------------------------------------------------------
+% 9. Provable Inference & TEE Vulnerability Literature (Added in Review Pass)
+% ------------------------------------------------------------------------------
+
+@techreport{rinberg2026flashprove,
+  author      = {Rinberg, Roy and Allain, Alex and Chiesa, Alessandro and Christ, Miranda and Dalal, Rahul and Fenzi, Giacomo and Mayer, Ben and Weissenberg, Guy},
+  title       = {{FlashProve}: An Open-Source Library for Provable Inference},
+  institution = {Anthropic},
+  type        = {Technical Report},
+  year        = {2026},
+  month       = nov,
+  note        = {Released 2 November 2026; code and Lean 4 formalization at \url{https://github.com/anthropics/FlashProve}; companion post at \url{https://www.anthropic.com/research/provable-inference}},
+  url         = {https://github.com/anthropics/FlashProve/blob/main/paper/paper.pdf}
+}
+
+@inproceedings{chuang2026teefail,
+  author    = {Chuang, Jalen and Seto, Alex and Berrios, Nicolas and van Schaik, Stephan and Garman, Christina and Genkin, Daniel},
+  title     = {{TEE.Fail}: Breaking Trusted Execution Environments via {DDR5} Memory Bus Interposition},
+  booktitle = {2026 {IEEE} Symposium on Security and Privacy ({SP})},
+  pages     = {4408--4426},
+  publisher = {IEEE},
+  year      = {2026},
+  doi       = {10.1109/SP63933.2026.00101},
+  url       = {https://tee.fail}
+}
+
+@inproceedings{demeulemeester2026batteringram,
+  author    = {De Meulemeester, Jesse and Oswald, David F. and Verbauwhede, Ingrid and Van Bulck, Jo},
+  title     = {Battering {RAM}: Low-Cost Interposer Attacks on Confidential Computing via Dynamic Memory Aliasing},
+  booktitle = {2026 {IEEE} Symposium on Security and Privacy ({SP})},
+  publisher = {IEEE},
+  year      = {2026},
+  doi       = {10.1109/SP63933.2026.00052},
+  url       = {https://batteringram.eu}
+}
+
+@inproceedings{demeulemeester2025badram,
+  author    = {De Meulemeester, Jesse and Wilke, Luca and Eisenbarth, Thomas and Oswald, David and Verbauwhede, Ingrid and Van Bulck, Jo},
+  title     = {{BadRAM}: Practical Memory Aliasing Attacks on Trusted Execution Environments},
+  booktitle = {2025 {IEEE} Symposium on Security and Privacy ({SP})},
+  pages     = {4117--4135},
+  publisher = {IEEE},
+  year      = {2025},
+  doi       = {10.1109/SP61157.2025.00104},
+  url       = {https://badram.eu}
+}
+
+@inproceedings{vanbulck2018foreshadow,
+  author    = {Van Bulck, Jo and Minkin, Marina and Weisse, Ofir and Genkin, Daniel and Kasikci, Baris and Piessens, Frank and Silberstein, Mark and Wenisch, Thomas F. and Yarom, Yuval and Strackx, Raoul},
+  title     = {Foreshadow: Extracting the Keys to the {Intel} {SGX} Kingdom with Transient Out-of-Order Execution},
+  booktitle = {27th {USENIX} Security Symposium ({USENIX} Security 18)},
+  pages     = {991--1008},
+  publisher = {USENIX Association},
+  year      = {2018},
+  url       = {https://www.usenix.org/conference/usenixsecurity18/presentation/bulck}
+}
+
+@inproceedings{murdock2020plundervolt,
+  author    = {Murdock, Kit and Oswald, David and Garcia, Flavio D. and Van Bulck, Jo and Gruss, Daniel and Piessens, Frank},
+  title     = {Plundervolt: Software-based Fault Injection Attacks against {Intel} {SGX}},
+  booktitle = {2020 {IEEE} Symposium on Security and Privacy ({SP})},
+  pages     = {1466--1482},
+  publisher = {IEEE},
+  year      = {2020},
+  doi       = {10.1109/SP40000.2020.00057}
+}
