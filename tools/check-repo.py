@@ -267,7 +267,7 @@ def _check_executor_invariants(rel: Path, data: dict) -> None:
 
     job_env = bench.get("env") or {}
     if isinstance(job_env, dict):
-        for var in ("TPOW_REQUIRE_CGROUP", "TPOW_PREFLIGHT_STRICT"):
+        for var in ("TPOW_REQUIRE_CGROUP", "TPOW_PREFLIGHT_STRICT", "TPOW_GPU_INDEX"):
             val = job_env.get(var)
             if isinstance(val, str) and "vars." in val:
                 err(f"{rel}: job env must not bind {var} directly to vars.* (clobbers host env to '' on upstream copies, HIGH-3)")
